@@ -163,18 +163,7 @@ pub enum Mode {
     Normal,
     Picker(Picker),
     ConfirmDelete(Hour),
-    TagPrompt(TagPrompt),
     Help,
-}
-
-/// Asking a tag for a project that has none yet.
-#[derive(Debug, Clone)]
-pub struct TagPrompt {
-    pub project: Project,
-    pub input: LineInput,
-    pub error: Option<String>,
-    /// asked while logging an entry (else: from the completion dropdown)
-    pub from_draft: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -219,6 +208,10 @@ pub struct App {
     pub dd_dismissed: Option<String>,
     /// keys typed while an entry is being posted, replayed afterwards
     pub typeahead: Vec<KeyEvent>,
+    /// tags bound to a project from the dropdown, saved once the entry is logged
+    pub bound_tags: HashSet<String>,
+    /// config change to mention when the entry is logged
+    pub saved_note: Option<String>,
     pub dry_run: bool,
     pub quit: bool,
 }
@@ -262,6 +255,8 @@ impl App {
             dd_sel: None,
             dd_dismissed: None,
             typeahead: Vec::new(),
+            bound_tags: HashSet::new(),
+            saved_note: None,
             dry_run: false,
             quit: false,
         };
@@ -402,11 +397,13 @@ impl App {
                         d.tag,
                         d.service.as_ref().map(|s| s.name.as_str()).unwrap_or("")
                     );
-                    let prefix = if self.dry_run { "dry-run: would log" } else { "logged" };
+                    let (prefix, updated) =
+                        if self.dry_run { ("dry-run: would log", "dry-run: would update") } else { ("logged", "updated") };
+                    let note = self.saved_note.take().map(|n| format!(" · {n}")).unwrap_or_default();
                     match replaced {
                         Some(Err(e)) => self.toast(Level::Error, format!("{prefix} {what}, but removing the old entry failed: {e}")),
-                        Some(Ok(())) => self.toast(Level::Success, format!("updated: {what}")),
-                        None => self.toast(Level::Success, format!("{prefix} {what}")),
+                        Some(Ok(())) => self.toast(Level::Success, format!("{updated}: {what}{note}")),
+                        None => self.toast(Level::Success, format!("{prefix} {what}{note}")),
                     }
                     self.input.clear();
                     self.editing = None;
@@ -443,6 +440,7 @@ impl App {
                         if let Some(d) = self.draft.take() {
                             self.busy = None;
                             self.typeahead.clear();
+                            self.saved_note = None;
                             if kind == JobKind::Post {
                                 // like the python tool: forget cached choices for this tag
                                 self.cache.forget(&d.tag);
@@ -589,8 +587,9 @@ impl App {
         self.draft = None;
         self.busy = None;
         self.mode = Mode::Normal;
+        let note = self.saved_note.take().map(|n| format!(" · {n}")).unwrap_or_default();
         if !why.is_empty() {
-            self.toast(Level::Info, why.to_string());
+            self.toast(Level::Info, format!("{why}{note}"));
         }
     }
 
@@ -607,6 +606,21 @@ impl App {
                     self.draft.as_mut().unwrap().project = Some(project);
                     continue;
                 }
+                // `tag!` on a tag saved in the config: pick again from all open projects
+                if d.force
+                    && let Some(number) = self.configured_number(&d.tag).cloned()
+                    && !self.open_projects.is_empty()
+                {
+                    let projects = self.open_projects.clone();
+                    let pre = projects.iter().position(|p| p.project_number == number);
+                    let items = projects
+                        .iter()
+                        .map(|p| PickItem { label: format!("{}  {}", p.project_number, p.name), detail: p.org().to_string(), badge: None })
+                        .collect();
+                    let title = format!("Project for {}", d.tag);
+                    self.open_picker(Picker::new(title, "project".into(), items, PickData::Projects(projects), pre));
+                    return;
+                }
                 let Some(lk) = self.lookups.get(&d.tag) else {
                     if self.employee.is_some() {
                         self.send(Job::Lookup { tag: d.tag.clone(), date: d.date });
@@ -615,7 +629,11 @@ impl App {
                     return;
                 };
                 if !lk.fallback && lk.candidates.len() == 1 {
-                    self.draft.as_mut().unwrap().project = Some(lk.candidates[0].clone());
+                    let project = lk.candidates[0].clone();
+                    if self.bound_tags.remove(&d.tag) {
+                        self.store_tag(&d.tag, &project);
+                    }
+                    self.draft.as_mut().unwrap().project = Some(project);
                     continue;
                 }
                 if lk.candidates.is_empty() {
@@ -772,16 +790,10 @@ impl App {
         match p.data {
             PickData::Projects(v) => {
                 d.project = v.get(idx).cloned();
+                // the tag matched several projects or none: remember the choice in ~/.timesheet
                 let tag = d.tag.clone();
-                // only a search with several hits makes a tag ambiguous: ask for one
-                let ambiguous = self.lookups.get(&tag).is_some_and(|lk| !lk.fallback && lk.candidates.len() > 1);
-                if let Some(project) = v.get(idx)
-                    && ambiguous
-                    && self.existing_tag_for(project).is_none()
-                    && !project.project_number.is_empty()
-                {
-                    self.ask_tag(project.clone(), &tag, true);
-                    return;
+                if let Some(project) = v.get(idx).cloned() {
+                    self.store_tag(&tag, &project);
                 }
             }
             PickData::Services(v) => d.service = v.get(idx).cloned(),
@@ -809,89 +821,47 @@ impl App {
             .cloned()
     }
 
-    /// Normalise `raw` and check it can become the tag of `p`.
-    pub fn validate_tag(&self, raw: &str, p: &Project) -> Result<String, String> {
-        let tag = raw.trim().to_uppercase();
-        if tag.is_empty() {
-            return Err("type a short tag, e.g. the client's name".into());
+    /// Config key under which `tag` should point at a project: the alias
+    /// target for aliases, the prefix for ticket-style tags (`ABC-123` -> `ABC`).
+    /// `None` when the tag can't be a config key.
+    pub fn tag_key(&self, tag: &str) -> Option<String> {
+        let tag = tag.trim().trim_end_matches('!').to_uppercase();
+        if tag.is_empty() || crate::resolve::looks_like_project_number(&tag) {
+            return None;
         }
-        if !tag.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
-            return Err("use letters, digits, - and _ only".into());
-        }
-        if crate::resolve::looks_like_project_number(&tag) {
-            return Err("that looks like a project number".into());
-        }
-        if let Some(n) = self.cfg.project_numbers.get(&tag)
-            && *n != p.project_number
-        {
-            return Err(format!("{tag} is already used for project {n}"));
-        }
-        if let Some(a) = self.cfg.aliases.get(&tag) {
-            return Err(format!("{tag} is already an alias of {a}"));
-        }
-        if let Some(m) = self.cache.tags.get(&tag)
-            && m.project.id != p.id
-        {
-            return Err(format!("{tag} is already used for {}", m.project.name));
-        }
-        Ok(tag)
-    }
-
-    pub fn ask_tag(&mut self, project: Project, suggestion: &str, from_draft: bool) {
-        let mut input = LineInput::default();
-        if self.validate_tag(suggestion, &project).is_ok() {
-            input.set(&suggestion.to_lowercase());
-        }
-        self.busy = None;
-        self.mode = Mode::TagPrompt(TagPrompt { project, input, error: None, from_draft });
-    }
-
-    fn confirm_tag(&mut self) {
-        let Mode::TagPrompt(tp) = &self.mode else { return };
-        let (text, project) = (tp.input.text(), tp.project.clone());
-        let tag = match self.validate_tag(&text, &project) {
-            Ok(t) => t,
-            Err(e) => {
-                if let Mode::TagPrompt(tp) = &mut self.mode {
-                    tp.error = Some(e);
-                }
-                return;
+        let tag = match tag.split_once('-') {
+            Some((prefix, rest)) if !prefix.is_empty() && !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) => {
+                prefix.to_string()
             }
+            _ => tag,
         };
-        let Mode::TagPrompt(tp) = std::mem::replace(&mut self.mode, Mode::Normal) else { return };
-        let number = tp.project.project_number.clone();
-        match self.cfg.add_project_number(&tag, &number) {
-            Ok(()) if self.cfg.path.is_some() => {
-                self.toast(Level::Success, format!("added {tag}={number} to ~/.timesheet"))
-            }
-            Ok(()) => self.toast(Level::Success, format!("{tag} → {number} (not saved: no config file)")),
+        let key = self.cfg.aliases.get(&tag).cloned().unwrap_or(tag);
+        key.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_').then_some(key)
+    }
+
+    /// Save `TAG=project-number` in `~/.timesheet` (not in dry-run) and use it
+    /// from now on.
+    pub fn store_tag(&mut self, tag: &str, project: &Project) {
+        let number = project.project_number.clone();
+        let Some(key) = self.tag_key(tag) else { return };
+        if number.is_empty() || self.cfg.project_numbers.get(&key) == Some(&number) {
+            return;
+        }
+        let result = if self.dry_run || self.cfg.path.is_none() {
+            self.cfg.project_numbers.insert(key.clone(), number.clone());
+            Ok(())
+        } else {
+            self.cfg.set_project_number(&key, &number)
+        };
+        match result {
+            Ok(()) if self.dry_run => self.saved_note = Some(format!("would add {key}={number} to ~/.timesheet")),
+            Ok(()) if self.cfg.path.is_some() => self.saved_note = Some(format!("added {key}={number} to ~/.timesheet")),
+            Ok(()) => self.saved_note = Some(format!("{key}={number} (demo: not saved)")),
             Err(e) => self.toast(Level::Error, format!("could not update ~/.timesheet: {e:#}")),
         }
         self.send(Job::SetConfig(Box::new(self.cfg.clone())));
-        self.lookups.insert(tag.clone(), ProjectLookup { candidates: vec![tp.project.clone()], fallback: false });
-        if tp.from_draft {
-            if let Some(d) = self.draft.as_mut() {
-                d.tag = tag;
-            }
-            self.advance();
-        } else if let Some((start, end, tok)) = self.first_token() {
-            let bang = if tok.ends_with('!') { "!" } else { "" };
-            self.input.replace_range(start, end, &format!("{}{bang}", tag.to_lowercase()));
-            if self.input.peek().is_some_and(char::is_whitespace) {
-                self.input.right();
-            } else {
-                self.input.insert(' ');
-            }
-            self.prefetch();
-        }
-    }
-
-    /// Esc in the tag prompt: log without a new tag / keep editing.
-    fn skip_tag(&mut self) {
-        let Mode::TagPrompt(tp) = std::mem::replace(&mut self.mode, Mode::Normal) else { return };
-        if tp.from_draft {
-            self.advance();
-        }
+        let lookup = ProjectLookup { candidates: vec![project.clone()], fallback: false };
+        self.lookups.insert(tag.trim_end_matches('!').to_uppercase(), lookup);
     }
 
     // ------------------------------------------------------------ navigation
@@ -990,25 +960,6 @@ impl App {
         match &mut self.mode {
             Mode::Help => {
                 self.mode = Mode::Normal;
-                return;
-            }
-            Mode::TagPrompt(tp) => {
-                match key.code {
-                    KeyCode::Enter => self.confirm_tag(),
-                    KeyCode::Esc => self.skip_tag(),
-                    KeyCode::Backspace => tp.input.backspace(),
-                    KeyCode::Delete => tp.input.delete(),
-                    KeyCode::Left => tp.input.left(),
-                    KeyCode::Right => tp.input.right(),
-                    KeyCode::Home => tp.input.home(),
-                    KeyCode::End => tp.input.end(),
-                    KeyCode::Char('u') if ctrl => tp.input.clear(),
-                    KeyCode::Char(c) if !ctrl && !c.is_whitespace() => {
-                        tp.input.insert(c);
-                        tp.error = None;
-                    }
-                    _ => {}
-                }
                 return;
             }
             Mode::ConfirmDelete(h) => {
@@ -1299,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_project_asks_once_then_remembers() {
+    fn ambiguous_project_is_saved_to_config() {
         let mut h = Harness::new();
         h.app.cache.tags.remove("ACME");
         h.app.cache.project_service.clear();
@@ -1307,57 +1258,27 @@ mod tests {
         h.key(KeyCode::Enter);
         let Mode::Picker(p) = &h.app.mode else { panic!("expected project picker") };
         assert_eq!(p.items.len(), 2);
-        // filter to the webshop and pick it
+        // filter to the webshop and pick it: stored as ACME=number, no questions
         h.typ("webshop");
-        h.key(KeyCode::Enter);
-        // the webshop has no tag yet: asked, prefilled with the typed tag
-        let Mode::TagPrompt(tp) = &h.app.mode else { panic!("expected tag prompt") };
-        assert_eq!(tp.input.text(), "acme");
         h.key(KeyCode::Enter);
         assert!(matches!(h.app.mode, Mode::Normal));
         assert_eq!(h.app.cfg.project_numbers["ACME"], "400-001");
         assert_eq!(h.backend.posted.len(), 1);
         assert_eq!(h.backend.posted[0]["project_id"], "project:acme1");
+        assert!(h.app.toast.as_ref().unwrap().text.contains("ACME=400-001"), "{:?}", h.app.toast.as_ref().map(|t| &t.text));
 
-        // second time: no questions
+        // second time: no questions, even without the remembered choice
+        h.app.cache.tags.remove("ACME");
+        h.app.lookups.clear();
         h.typ("acme 2");
         h.key(KeyCode::Enter);
         assert!(matches!(h.app.mode, Mode::Normal));
         assert_eq!(h.backend.posted.len(), 2);
         assert_eq!(h.backend.posted[1]["project_id"], "project:acme1");
-        assert_eq!(h.backend.posted[1]["note"], "[ACME] build stuff");
     }
 
     #[test]
-    fn tag_prompt_rejects_duplicates_and_can_be_skipped() {
-        let mut h = Harness::new();
-        h.app.cache.tags.remove("ACME");
-        h.typ("acme 1 misc");
-        h.key(KeyCode::Enter);
-        let Mode::Picker(_) = &h.app.mode else { panic!("expected project picker") };
-        h.typ("webshop");
-        h.key(KeyCode::Enter);
-        let Mode::TagPrompt(tp) = &h.app.mode else { panic!("expected tag prompt") };
-        assert_eq!(tp.input.text(), "acme");
-        // TECH is configured for another project, RENSA remembered for another one
-        for taken in ["tech", "rensa"] {
-            if let Mode::TagPrompt(tp) = &mut h.app.mode {
-                tp.input.set(taken);
-            }
-            h.key(KeyCode::Enter);
-            let Mode::TagPrompt(tp) = &h.app.mode else { panic!("must stay open") };
-            assert!(tp.error.as_deref().unwrap().contains("already"), "{:?}", tp.error);
-        }
-        // esc: log without saving a tag
-        h.key(KeyCode::Esc);
-        assert_eq!(h.backend.posted.len(), 1);
-        assert_eq!(h.backend.posted[0]["project_id"], "project:acme1");
-        assert_eq!(h.backend.posted[0]["note"], "[ACME] misc");
-        assert!(!h.app.cfg.project_numbers.contains_key("ACME"));
-    }
-
-    #[test]
-    fn no_match_picker_does_not_ask_for_a_tag() {
+    fn no_match_pick_is_saved_to_config() {
         let mut h = Harness::new();
         h.typ("zzz 1 misc");
         h.key(KeyCode::Enter);
@@ -1366,8 +1287,75 @@ mod tests {
         h.key(KeyCode::Enter);
         assert!(matches!(h.app.mode, Mode::Normal));
         assert_eq!(h.backend.posted[0]["note"], "[ZZZ] misc");
-        assert!(h.app.cfg.project_numbers.is_empty() || !h.app.cfg.project_numbers.contains_key("ZZZ"));
-        assert_eq!(h.app.cache.tags["ZZZ"].project.id, "project:acme1");
+        assert_eq!(h.app.cfg.project_numbers["ZZZ"], "400-001");
+    }
+
+    #[test]
+    fn ticket_tags_store_their_prefix() {
+        let mut h = Harness::new();
+        assert_eq!(h.app.tag_key("zzz-123").as_deref(), Some("ZZZ"));
+        h.app.cfg.aliases.insert("ZZ".into(), "ZZZ".into());
+        assert_eq!(h.app.tag_key("zz!").as_deref(), Some("ZZZ")); // aliases store under their target
+        assert_eq!(h.app.tag_key("103-265"), None);
+        assert_eq!(h.app.tag_key("a.b"), None);
+        h.typ("zzz-123 1 ticket");
+        h.key(KeyCode::Enter);
+        h.typ("webshop");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.app.cfg.project_numbers["ZZZ"], "400-001");
+        assert!(!h.app.cfg.project_numbers.contains_key("ZZZ-123"));
+        // another ticket of the same prefix now resolves without asking
+        h.app.lookups.clear();
+        h.app.cache.tags.clear();
+        h.typ("zzz-456 1");
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.backend.posted[1]["project_id"], "project:acme1");
+    }
+
+    #[test]
+    fn force_repicks_a_saved_tag_and_replaces_the_line() {
+        let dir = std::env::temp_dir().join(format!("timesheet-app-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("timesheet");
+        std::fs::write(&path, crate::config::initial_config("J", crate::config::DEFAULT_URL, "k", "s")).unwrap();
+        let mut h = Harness::new();
+        h.app.cfg.path = Some(path.clone());
+        // wrong pick first
+        h.typ("zzz 1");
+        h.key(KeyCode::Enter);
+        h.typ("webshop");
+        h.key(KeyCode::Enter);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ZZZ=400-001"));
+        // zzz! offers all open projects again; the new choice replaces the line
+        h.typ("zzz! 1");
+        h.key(KeyCode::Enter);
+        let Mode::Picker(p) = &h.app.mode else { panic!("expected project picker") };
+        assert_eq!(p.subtitle, "project");
+        h.typ("tech");
+        h.key(KeyCode::Enter);
+        while let Mode::Picker(_) = h.app.mode {
+            h.key(KeyCode::Enter); // service / type pickers forced by `!`
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("ZZZ=103-265") && !text.contains("ZZZ=400-001"), "{text}");
+        assert_eq!(h.backend.posted[1]["project_id"], "project:tech");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dry_run_does_not_write_config() {
+        let mut h = Harness::new();
+        h.app.dry_run = true;
+        h.app.cfg.path = Some(std::path::PathBuf::from("/nonexistent/timesheet"));
+        h.typ("zzz 1");
+        h.key(KeyCode::Enter);
+        h.typ("webshop");
+        h.key(KeyCode::Enter);
+        // in memory only (the path doesn't exist, so a write would have failed)
+        assert_eq!(h.app.cfg.project_numbers["ZZZ"], "400-001");
+        let t = &h.app.toast.as_ref().unwrap().text;
+        assert!(t.starts_with("dry-run: would log") && t.contains("would add ZZZ=400-001"), "{t}");
     }
 
     #[test]
@@ -1587,7 +1575,7 @@ mod tests {
         assert!(matches!(h.app.mode, Mode::Normal));
         assert_eq!(h.backend.posted[0]["project_id"], "project:acme1");
         assert_eq!(h.backend.posted[0]["note"], "[WEB] shop");
-        assert!(!h.app.cfg.project_numbers.contains_key("WEB"), "config untouched");
+        assert_eq!(h.app.cfg.project_numbers["WEB"], "400-001", "bound tag saved once logged");
 
         // now offered as remembered tag
         h.typ("webs");

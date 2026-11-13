@@ -204,6 +204,8 @@ const PAGE: usize = 100;
 
 impl HttpBackend {
     pub fn new(cfg: Config, dry_run: bool) -> Result<Self> {
+        // TLS crypto: ring (already installed on a second call, which is fine)
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::blocking::Client::builder()
             .user_agent(concat!("timesheet-rs/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
@@ -488,6 +490,19 @@ impl Backend for FakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_run_never_sends_writes() {
+        // nothing listens on port 1: any real request would fail
+        let cfg = Config { url: "http://127.0.0.1:1/api/v2".into(), key: "k".into(), secret: "s".into(), ..Default::default() };
+        let mut b = HttpBackend::new(cfg.clone(), true).unwrap();
+        assert_eq!(b.post_hours(&json!({"hours": 1})).unwrap()["id"], "hours:dry-run");
+        b.delete_hours("hours:1").unwrap();
+        // the same backend without dry-run does try the network
+        let mut live = HttpBackend::new(cfg, false).unwrap();
+        assert!(live.post_hours(&json!({"hours": 1})).is_err());
+        assert!(live.delete_hours("hours:1").is_err());
+    }
 
     #[test]
     fn payload_matches_python() {

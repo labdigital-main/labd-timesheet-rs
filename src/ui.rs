@@ -66,7 +66,6 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
             );
         }
         Mode::Help => draw_help(f, area),
-        Mode::TagPrompt(tp) => draw_tag_prompt(f, app, tp, area),
         Mode::Normal => {}
     }
 }
@@ -600,48 +599,6 @@ fn draw_picker(f: &mut Frame, p: &Picker, area: Rect) {
         .highlight_symbol("▌ ");
     let mut state = ListState::default().with_selected(if p.visible.is_empty() { None } else { Some(p.selected) });
     f.render_stateful_widget(list_w, list, &mut state);
-}
-
-fn draw_tag_prompt(f: &mut Frame, app: &App, tp: &crate::app::TagPrompt, area: Rect) {
-    let r = centered(area, 66, 10);
-    f.render_widget(Clear, r);
-    let p = &tp.project;
-    let text = tp.input.text();
-    let preview = match app.validate_tag(&text, p) {
-        Ok(tag) => Line::from(vec![
-            Span::styled("adds ", Style::new().fg(DIM)),
-            Span::styled(format!("{tag}={}", p.project_number), Style::new().fg(OK)),
-            Span::styled(
-                if app.cfg.path.is_some() { " to ~/.timesheet" } else { " (demo: not saved)" },
-                Style::new().fg(DIM),
-            ),
-        ]),
-        Err(_) if text.is_empty() => Line::from(Span::styled("a short word you'll type to log on this project", Style::new().fg(DIM))),
-        Err(e) => Line::from(Span::styled(format!("✗ {e}"), Style::new().fg(ERR))),
-    };
-    let skip = if tp.from_draft { " log without a tag" } else { " cancel" };
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(format!("{}  ", p.project_number), Style::new().fg(DIM)),
-            Span::styled(p.name.clone(), Style::new().bold()),
-        ]),
-        Line::from(Span::styled(p.org().to_string(), Style::new().fg(DIM))),
-        Line::raw(""),
-        Line::from(vec![
-            Span::styled("tag ❯ ", Style::new().fg(ACCENT).bold()),
-            Span::styled(text.clone(), Style::new().fg(ACCENT).bold()),
-        ]),
-        tp.error.as_ref().map_or(preview, |e| Line::from(Span::styled(format!("✗ {e}"), Style::new().fg(ERR)))),
-        Line::raw(""),
-        Line::from(
-            [key_hint("⏎", "save tag"), key_hint("esc", skip.trim())].concat(),
-        ),
-    ];
-    let block = popup_block(" This project has no tag yet ", ACCENT);
-    let inner = block.inner(r);
-    f.render_widget(Paragraph::new(lines).block(block), r);
-    let before: String = text.chars().take(tp.input.cursor()).collect();
-    f.set_cursor_position(Position { x: inner.x + 6 + before.width() as u16, y: inner.y + 3 });
 }
 
 fn draw_help(f: &mut Frame, area: Rect) {

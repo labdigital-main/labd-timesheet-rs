@@ -21,12 +21,28 @@ A fast terminal UI for logging hours in Simplicate. It is a Rust/ratatui rewrite
 
 ## Install
 
+Download the archive for your platform from this repository's GitHub Releases page, unpack it and put
+`timesheet` on your `PATH`:
+
+| platform                         | archive                                  |
+|----------------------------------|------------------------------------------|
+| Ubuntu / any Linux, x86_64       | `timesheet-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` |
+| Ubuntu / any Linux, arm64        | `timesheet-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz` |
+| macOS 11+, Apple silicon         | `timesheet-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
+| macOS 10.13+, Intel              | `timesheet-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
+
+The Linux binaries are fully static (musl, rustls with ring), so one binary runs on every Ubuntu
+release. The macOS binaries only link system libraries. On macOS, if Gatekeeper blocks the
+unsigned binary, run `xattr -d com.apple.quarantine timesheet` once.
+
+Or build it yourself:
+
     cargo install --path .
 
 ## Usage
 
     timesheet              # log hours
-    timesheet --dry-run    # real data, but posting and deleting are simulated
+    timesheet --dry-run    # real data, but nothing is posted, deleted or saved (also --dry, -n)
     timesheet --demo       # fake data, no network, no config needed
     timesheet --ls [TAG]   # show what TAG resolves to (or all open projects)
 
@@ -45,16 +61,21 @@ While you type the tag, a dropdown suggests:
 - **Tags** you know, either remembered or from config. They match on the tag itself or on their project name,
   so `operate` finds `ACME`.
 - **Open Simplicate projects**, matched on number, name or organisation. If you pick a project, the word you
-  typed becomes its tag and is remembered after the first entry. If a tag already points at that project,
+  typed becomes its tag and is saved to `~/.timesheet` when you log the entry. If a tag already points at that project,
   that tag is inserted instead.
 
-### Ambiguous tags get saved to the config
+### Picked projects are saved to the config
 
-If a tag's search finds more than one project and the one you pick has no tag yet, you're asked for a
-tag. The prompt is prefilled with what you typed. If the tag is not already used (in `project_numbers`,
-`project_aliases` or for another remembered project), it is added to `~/.timesheet` as
-`TAG=project-number` under `[simplicate.project_numbers]`. Nothing else in the file changes. Esc skips
-this, and the entry is still logged.
+If a tag matches several projects, or none, you pick one from a list. The choice is saved to
+`~/.timesheet` as `TAG=project-number` under `[simplicate.project_numbers]`, with the tag in capitals
+and without asking. Next time the tag goes straight to that project. Some details:
+
+- An existing line for the tag is replaced, never duplicated. Nothing else in the file changes.
+- Ticket-style tags store their prefix: picking a project for `abc-123` saves `ABC=…`, so `abc-456` works too.
+- For an alias (`[simplicate.project_aliases]`), the alias target is saved.
+- Picking a project from the completion dropdown saves it the same way when you press Enter to log.
+- Picked the wrong one? `tag!` (or Alt+Enter) shows all open projects again, and the new choice replaces the line.
+- With `--dry-run` nothing is written: the toast says what would have been added.
 
 ### Hours
 
@@ -91,6 +112,7 @@ tool, you can't log on future dates or on dates more than 60 days back.
 On the first run, without a config file, a setup screen asks for your name, API key and secret. It
 checks them against Simplicate and writes the file (mode 600) with
 `url=https://labdigital.simplicate.nl/api/v2` and empty `project_aliases` and `project_numbers` sections.
+An existing `[simplicate.tickets]` section (from the python tool) is still read.
 
 ```ini
 [simplicate]
@@ -104,12 +126,28 @@ TECH=103-265
 
 [simplicate.project_aliases]
 LSF=LFS
-
-[simplicate.tickets]
-LABD-144=LDI-293
 ```
 
 ## Development
 
     cargo test
     cargo run -- --demo
+
+## Releasing
+
+Releases use [changesets](https://github.com/changesets/changesets):
+
+1. In a PR, describe user-facing changes with `npx changeset` (choose patch/minor/major). This adds a
+   file under `.changeset/`.
+2. After it's merged to `main`, the Release workflow opens or updates a **chore: release** PR. That PR
+   bumps the version in `package.json`, `Cargo.toml` and `Cargo.lock` and updates `CHANGELOG.md`.
+3. Merging that PR builds the four static binaries, creates tag `vX.Y.Z` and publishes a GitHub release
+   with `.tar.gz` archives, `.sha256` checksums and the changelog as notes.
+
+A release is only made when no changesets are pending and tag `v<Cargo.toml version>` doesn't exist
+yet, so re-running the workflow is safe.
+
+Repository settings this needs: *Settings → Actions → General → Workflow permissions* must allow
+"Read and write permissions" and "Allow GitHub Actions to create and approve pull requests". PRs
+created with the default `GITHUB_TOKEN` don't trigger the CI workflow. To get checks on the release PR,
+close and reopen it, or give the action a PAT or GitHub App token.
