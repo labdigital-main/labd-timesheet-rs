@@ -1,0 +1,151 @@
+mod api;
+mod app;
+mod cache;
+mod complete;
+mod config;
+mod hours;
+mod input;
+mod resolve;
+mod setup;
+mod ui;
+mod worker;
+
+use anyhow::Result;
+use std::time::Duration;
+
+const HELP: &str = "\
+timesheet — quick encoding of hours in Simplicate
+
+USAGE:
+    timesheet [--dry-run] [--demo]
+    timesheet --ls [TAG]
+
+OPTIONS:
+    --dry-run   talk to Simplicate but don't actually post or delete hours
+    --demo      run against built-in fake data (no network, no config needed)
+    --ls [TAG]  list matching projects (and their services) for TAG, or all open projects
+    -h, --help  show this help
+
+Configuration is read from ~/.timesheet (shared with the python tool).
+Choices are remembered in ~/.cache/timesheet-rs/cache.json.";
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if has("-h") || has("--help") {
+        println!("{HELP}");
+        return Ok(());
+    }
+    if has("-V") || has("--version") {
+        println!("timesheet {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let demo = has("--demo");
+    let dry_run = has("--dry-run");
+    let today = chrono::Local::now().date_naive();
+
+    // first run: create ~/.timesheet
+    let mut terminal = None;
+    let path = config::config_path();
+    if !demo && !path.exists() {
+        let mut t = ratatui::init();
+        match setup::run(&mut t, &path) {
+            Ok(Some(_)) => terminal = Some(t),
+            Ok(None) => {
+                ratatui::restore();
+                println!("setup cancelled — nothing written");
+                return Ok(());
+            }
+            Err(e) => {
+                ratatui::restore();
+                return Err(e);
+            }
+        }
+    }
+
+    let (cfg, backend, cache): (config::Config, Box<dyn api::Backend>, cache::Cache) = if demo {
+        let cfg = config::Config { user: "Demo User".into(), ..Default::default() };
+        (cfg, Box::new(api::FakeBackend::demo()), cache::Cache::load(None))
+    } else {
+        let cfg = config::Config::load()?;
+        let backend = api::HttpBackend::new(cfg.clone(), dry_run)?;
+        (cfg, Box::new(backend), cache::Cache::load(Some(cache::Cache::default_path())))
+    };
+
+    if has("--ls") {
+        if terminal.take().is_some() {
+            ratatui::restore();
+        }
+        return list(backend, &cfg, args.iter().skip_while(|a| *a != "--ls").nth(1), today);
+    }
+
+    let mut cache = cache;
+    if dry_run {
+        cache.detach();
+    }
+    let mut app = app::App::new(cfg.clone(), cache, today);
+    app.dry_run = dry_run;
+    let (jobs, events) = worker::spawn(backend, cfg);
+
+    let mut terminal = terminal.unwrap_or_else(ratatui::init);
+    let mut tick = 0usize;
+    let result = (|| -> Result<()> {
+        loop {
+            for job in app.outbox.drain(..) {
+                let _ = jobs.send(job);
+            }
+            terminal.draw(|f| ui::draw(f, &app, tick))?;
+            if crossterm::event::poll(Duration::from_millis(80))? {
+                while crossterm::event::poll(Duration::ZERO)? {
+                    if let crossterm::event::Event::Key(k) = crossterm::event::read()? {
+                        app.on_key(k);
+                    }
+                }
+            } else {
+                tick = tick.wrapping_add(1);
+            }
+            let now = chrono::Local::now().date_naive();
+            if now != app.today {
+                app.today = now; // running past midnight
+            }
+            while let Ok(ev) = events.try_recv() {
+                app.on_event(ev);
+            }
+            if app.quit {
+                return Ok(());
+            }
+        }
+    })();
+    ratatui::restore();
+    result
+}
+
+fn list(mut b: Box<dyn api::Backend>, cfg: &config::Config, tag: Option<&String>, today: chrono::NaiveDate) -> Result<()> {
+    match tag {
+        Some(tag) => {
+            let r = resolve::lookup_tag(b.as_mut(), cfg, tag, today)?;
+            if r.fallback {
+                println!("no project matches {tag}; open projects:");
+            }
+            for p in &r.candidates {
+                println!("{}  {}  [{}]", p.project_number, p.name, p.org());
+            }
+            if r.candidates.len() == 1 {
+                for s in resolve::services(b.as_mut(), &r.candidates[0].id)?.into_iter().filter(|s| resolve::service_open(s, today)) {
+                    let types: Vec<String> = s
+                        .hour_types
+                        .iter()
+                        .map(|t| format!("{}{}", t.hourstype.label, if t.billable == Some(true) { " ●" } else { "" }))
+                        .collect();
+                    println!("    {}  — {}", s.name, types.join(", "));
+                }
+            }
+        }
+        None => {
+            for p in &resolve::open_projects(b.as_mut(), today)? {
+                println!("{}  {}  [{}]", p.project_number, p.name, p.org());
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,240 @@
+//! Reads the `~/.timesheet` ini file shared with the python implementation.
+//!
+//! Hand-parsed on purpose: values (api key/secret) must be taken verbatim,
+//! without any escape, quote or inline-comment processing.
+
+use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_URL: &str = "https://labdigital.simplicate.nl/api/v2";
+const NUMBERS_SECTION: &str = "simplicate.project_numbers";
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Config {
+    pub user: String,
+    pub url: String,
+    pub key: String,
+    pub secret: String,
+    /// TAG -> other TAG (`[simplicate.project_aliases]`)
+    pub aliases: HashMap<String, String>,
+    /// TAG -> simplicate project number (`[simplicate.project_numbers]`)
+    pub project_numbers: HashMap<String, String>,
+    /// TICKET -> other TICKET (`[simplicate.tickets]`)
+    pub tickets: HashMap<String, String>,
+    /// file this config was read from (None: in-memory, e.g. --demo)
+    pub path: Option<PathBuf>,
+}
+
+pub fn config_path() -> PathBuf {
+    dirs::home_dir().unwrap_or_default().join(".timesheet")
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let path = config_path();
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let mut cfg = Self::parse(&text)?;
+        cfg.path = Some(path);
+        Ok(cfg)
+    }
+
+    /// Add `TAG=number` to `[simplicate.project_numbers]`, in memory and on disk.
+    pub fn add_project_number(&mut self, tag: &str, number: &str) -> Result<()> {
+        self.project_numbers.insert(tag.to_uppercase(), number.to_string());
+        if let Some(path) = &self.path {
+            let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+            write_preserving(path, &insert_key(&text, NUMBERS_SECTION, &tag.to_uppercase(), number))?;
+        }
+        Ok(())
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut sections: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut current = String::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                current = line[1..line.len() - 1].trim().to_lowercase();
+                continue;
+            }
+            let Some(pos) = line.find(['=', ':']) else {
+                continue;
+            };
+            let (k, v) = (line[..pos].trim(), line[pos + 1..].trim());
+            sections
+                .entry(current.clone())
+                .or_default()
+                .push((k.to_string(), v.to_string()));
+        }
+
+        let get = |section: &str, key: &str| -> String {
+            sections
+                .get(section)
+                .and_then(|items| items.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let map = |section: &str, upper_values: bool| -> HashMap<String, String> {
+            sections
+                .get(section)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|(k, v)| {
+                            let v = if upper_values { v.to_uppercase() } else { v.clone() };
+                            (k.to_uppercase(), v)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let cfg = Config {
+            user: get("simplicate", "user"),
+            url: get("simplicate", "url").trim_end_matches('/').to_string(),
+            key: get("simplicate", "key"),
+            secret: get("simplicate", "secret"),
+            aliases: map("simplicate.project_aliases", true),
+            project_numbers: map("simplicate.project_numbers", false),
+            tickets: map("simplicate.tickets", true),
+            path: None,
+        };
+        for (name, val) in [("user", &cfg.user), ("url", &cfg.url), ("key", &cfg.key), ("secret", &cfg.secret)] {
+            if val.is_empty() {
+                bail!("missing `{name}` in [simplicate] section of {}", config_path().display());
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// All tags the config knows about (for completion).
+    pub fn known_tags(&self) -> impl Iterator<Item = &String> {
+        self.aliases.keys().chain(self.project_numbers.keys())
+    }
+}
+
+/// Insert `key=value` at the end of `[section]` (created at the end of the
+/// file when missing), leaving everything else untouched.
+pub fn insert_key(text: &str, section: &str, key: &str, value: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let header = |l: &str| {
+        let t = l.trim();
+        (t.starts_with('[') && t.ends_with(']')).then(|| t[1..t.len() - 1].trim().to_lowercase())
+    };
+    let entry = format!("{key}={value}");
+    let Some(start) = lines.iter().position(|l| header(l).as_deref() == Some(section)) else {
+        let mut out = text.trim_end().to_string();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        return format!("{out}[{section}]\n{entry}\n");
+    };
+    // after the last key line of the section (before trailing blanks/comments)
+    let end = lines[start + 1..].iter().position(|l| header(l).is_some()).map_or(lines.len(), |i| start + 1 + i);
+    let last_key = (start + 1..end)
+        .rev()
+        .find(|&i| {
+            let t = lines[i].trim();
+            !t.is_empty() && !t.starts_with('#') && !t.starts_with(';')
+        })
+        .unwrap_or(start);
+    let mut out: Vec<&str> = lines[..=last_key].to_vec();
+    out.push(&entry);
+    out.extend_from_slice(&lines[last_key + 1..]);
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
+/// Write `text` to `path` atomically; keeps the file private (it holds secrets).
+pub fn write_preserving(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
+}
+
+/// Contents of a fresh `~/.timesheet`.
+pub fn initial_config(user: &str, url: &str, key: &str, secret: &str) -> String {
+    format!(
+        "[simplicate]\nuser={user}\nurl={url}\nkey={key}\nsecret={secret}\n\n\
+         [simplicate.project_aliases]\n\n\
+         [simplicate.project_numbers]\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inserts_into_existing_section() {
+        let text = "[simplicate]\nuser=x\n\n[simplicate.project_numbers]\n# c\nA=1\nB=2\n\n[simplicate.tickets]\n";
+        let out = insert_key(text, NUMBERS_SECTION, "NEW", "103-001");
+        assert_eq!(out, "[simplicate]\nuser=x\n\n[simplicate.project_numbers]\n# c\nA=1\nB=2\nNEW=103-001\n\n[simplicate.tickets]\n");
+        // empty section, last in file
+        let out = insert_key("[simplicate.project_numbers]\n", NUMBERS_SECTION, "X", "1");
+        assert_eq!(out, "[simplicate.project_numbers]\nX=1\n");
+        // missing section
+        let out = insert_key("[simplicate]\nuser=x\n", NUMBERS_SECTION, "X", "1");
+        assert_eq!(out, "[simplicate]\nuser=x\n\n[simplicate.project_numbers]\nX=1\n");
+    }
+
+    #[test]
+    fn initial_config_parses() {
+        let text = initial_config("Jane Doe", DEFAULT_URL, "k", "s");
+        let cfg = Config::parse(&text).unwrap();
+        assert_eq!(cfg.url, DEFAULT_URL);
+        assert!(cfg.project_numbers.is_empty());
+        let text = insert_key(&text, NUMBERS_SECTION, "TECH", "103-265");
+        assert_eq!(Config::parse(&text).unwrap().project_numbers["TECH"], "103-265");
+    }
+
+    #[test]
+    fn add_project_number_writes_file() {
+        let dir = std::env::temp_dir().join(format!("timesheet-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("timesheet");
+        std::fs::write(&path, initial_config("J", DEFAULT_URL, "k", "s")).unwrap();
+        let mut cfg = Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        cfg.path = Some(path.clone());
+        cfg.add_project_number("web", "400-001").unwrap();
+        let back = Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.project_numbers["WEB"], "400-001");
+        assert_eq!(back.key, "k");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parses_sections_verbatim() {
+        let cfg = Config::parse(
+            "# comment\n[simplicate]\nuser=Jane Doe\nurl=https://x.simplicate.nl/api/v2/\nkey=a#b;c\nsecret= s%3=x \n\n\
+             [simplicate.project_aliases]\nlsf=lfs\n[simplicate.project_numbers]\n167=103-278\nTech=103-265\n[simplicate.tickets]\nlabd-1=ldi-2\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.user, "Jane Doe");
+        assert_eq!(cfg.url, "https://x.simplicate.nl/api/v2");
+        assert_eq!(cfg.key, "a#b;c");
+        assert_eq!(cfg.secret, "s%3=x");
+        assert_eq!(cfg.aliases["LSF"], "LFS");
+        assert_eq!(cfg.project_numbers["167"], "103-278");
+        assert_eq!(cfg.project_numbers["TECH"], "103-265");
+        assert_eq!(cfg.tickets["LABD-1"], "LDI-2");
+    }
+
+    #[test]
+    fn missing_credentials_is_error() {
+        assert!(Config::parse("[simplicate]\nuser=x\n").is_err());
+    }
+}

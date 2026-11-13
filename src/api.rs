@@ -1,0 +1,540 @@
+//! Simplicate API: lenient models, a `Backend` trait, the HTTP client and an
+//! in-memory fake used for tests and `--demo`.
+
+use crate::config::Config;
+use anyhow::{Result, anyhow};
+use chrono::NaiveDate;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+// ---------------------------------------------------------------- models
+
+fn lenient_f64<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        Value::String(s) => s.trim().parse().unwrap_or(0.0),
+        _ => 0.0,
+    })
+}
+
+fn lenient_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => s,
+        Value::Null => String::new(),
+        v => v.to_string(),
+    })
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct Named {
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub id: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct Employee {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct Project {
+    pub id: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub name: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub project_number: String,
+    #[serde(default)]
+    pub end_date: Option<String>,
+    #[serde(default)]
+    pub organization: Option<Named>,
+}
+
+impl Project {
+    pub fn org(&self) -> &str {
+        self.organization.as_ref().map(|o| o.name.as_str()).unwrap_or("")
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct HourType {
+    pub id: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub label: String,
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct ServiceHourType {
+    pub hourstype: HourType,
+    #[serde(default)]
+    pub billable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct Service {
+    pub id: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub name: String,
+    #[serde(default)]
+    pub write_hours_end_date: Option<String>,
+    #[serde(default)]
+    pub hour_types: Vec<ServiceHourType>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct Hour {
+    pub id: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub note: String,
+    #[serde(default, deserialize_with = "lenient_f64")]
+    pub hours: f64,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub start_date: String,
+    #[serde(default)]
+    pub project: Option<Named>,
+    #[serde(default)]
+    pub projectservice: Option<Named>,
+    #[serde(default, rename = "type")]
+    pub hourtype: Option<HourType>,
+    #[serde(default)]
+    pub billable: Option<bool>,
+    #[serde(default)]
+    pub locked: Option<bool>,
+    #[serde(default)]
+    pub leave_id: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+impl Hour {
+    pub fn date(&self) -> Option<NaiveDate> {
+        NaiveDate::parse_from_str(self.start_date.get(..10)?, "%Y-%m-%d").ok()
+    }
+
+    /// Leave, holidays, scheduled rows: not regular work.
+    pub fn is_leave(&self) -> bool {
+        self.leave_id.as_deref().is_some_and(|s| !s.is_empty())
+            || self.hourtype.as_ref().and_then(|t| t.kind.as_deref()).is_some_and(|k| k != "normal")
+            || self.source.as_deref() == Some("schedule")
+    }
+
+    /// Whether we allow deleting / editing this row.
+    pub fn editable(&self) -> bool {
+        !self.is_leave() && !self.locked.unwrap_or(false)
+    }
+
+    /// `[TAG] summary` -> (TAG, summary)
+    pub fn tag_and_summary(&self) -> Option<(String, String)> {
+        split_note(&self.note)
+    }
+
+    pub fn project_name(&self) -> &str {
+        self.project.as_ref().map(|p| p.name.as_str()).unwrap_or("")
+    }
+    pub fn service_name(&self) -> &str {
+        self.projectservice.as_ref().map(|p| p.name.as_str()).unwrap_or("")
+    }
+    pub fn type_label(&self) -> &str {
+        self.hourtype.as_ref().map(|p| p.label.as_str()).unwrap_or("")
+    }
+}
+
+pub fn split_note(note: &str) -> Option<(String, String)> {
+    let rest = note.trim_start().strip_prefix('[')?;
+    let (tag, summary) = rest.split_once(']')?;
+    let tag = tag.trim();
+    if tag.is_empty() || tag.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((tag.to_uppercase(), summary.trim().to_string()))
+}
+
+/// The POST body, identical to the python implementation.
+#[allow(clippy::too_many_arguments)]
+pub fn hours_payload(
+    employee_id: &str,
+    project_id: &str,
+    service_id: &str,
+    type_id: &str,
+    note: &str,
+    date: NaiveDate,
+    hours: f64,
+) -> Value {
+    json!({
+        "employee_id": employee_id,
+        "project_id": project_id,
+        "projectservice_id": service_id,
+        "type_id": type_id,
+        "note": note,
+        "source": "timesheet",
+        "start_date": date.format("%Y-%m-%d").to_string(),
+        "hours": (hours * 100.0).round() / 100.0,
+        "is_time_defined": true,
+    })
+}
+
+// ---------------------------------------------------------------- backend
+
+pub type Query = Vec<(String, String)>;
+
+pub trait Backend: Send {
+    fn employee(&mut self, name: &str) -> Result<Employee>;
+    fn projects(&mut self, query: &Query) -> Result<Vec<Project>>;
+    fn services(&mut self, query: &Query) -> Result<Vec<Service>>;
+    fn hours(&mut self, employee_id: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Hour>>;
+    fn post_hours(&mut self, body: &Value) -> Result<Value>;
+    fn delete_hours(&mut self, id: &str) -> Result<()>;
+}
+
+pub struct HttpBackend {
+    cfg: Config,
+    http: reqwest::blocking::Client,
+    dry_run: bool,
+}
+
+const PAGE: usize = 100;
+
+impl HttpBackend {
+    pub fn new(cfg: Config, dry_run: bool) -> Result<Self> {
+        let http = reqwest::blocking::Client::builder()
+            .user_agent(concat!("timesheet-rs/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        Ok(Self { cfg, http, dry_run })
+    }
+
+    fn req(&self, method: reqwest::Method, path: &str) -> reqwest::blocking::RequestBuilder {
+        self.http
+            .request(method, format!("{}{}", self.cfg.url, path))
+            .header("Authentication-Key", &self.cfg.key)
+            .header("Authentication-Secret", &self.cfg.secret)
+    }
+
+    fn check(resp: reqwest::blocking::Response) -> Result<Value> {
+        let status = resp.status();
+        let text = resp.text()?;
+        if !status.is_success() {
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v.get("errors")
+                        .or_else(|| v.get("message"))
+                        .map(|e| e.to_string())
+                })
+                .unwrap_or_else(|| text.chars().take(200).collect());
+            return Err(anyhow!("HTTP {status}: {msg}"));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Paged GET returning all rows of `data`.
+    fn get_all<T: serde::de::DeserializeOwned>(&self, path: &str, query: &Query) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        loop {
+            let mut q = query.clone();
+            q.push(("limit".into(), PAGE.to_string()));
+            q.push(("offset".into(), offset.to_string()));
+            let body = Self::check(self.req(reqwest::Method::GET, path).query(&q).send()?)?;
+            let rows = body.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+            let n = rows.len();
+            offset += n;
+            for row in rows {
+                // skip rows we cannot understand instead of failing the whole list
+                if let Ok(v) = serde_json::from_value(row) {
+                    out.push(v);
+                }
+            }
+            if n < PAGE {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+fn q(pairs: &[(&str, &str)]) -> Query {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+impl Backend for HttpBackend {
+    fn employee(&mut self, name: &str) -> Result<Employee> {
+        let rows: Vec<Employee> = self.get_all("/hrm/employee", &q(&[("q[name]", name)]))?;
+        rows.into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no simplicate employee named `{name}`"))
+    }
+
+    fn projects(&mut self, query: &Query) -> Result<Vec<Project>> {
+        self.get_all("/projects/project", query)
+    }
+
+    fn services(&mut self, query: &Query) -> Result<Vec<Service>> {
+        self.get_all("/projects/service", query)
+    }
+
+    fn hours(&mut self, employee_id: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Hour>> {
+        let from = format!("{} 00:00:00", from.format("%Y-%m-%d"));
+        let to = format!("{} 23:59:59", to.format("%Y-%m-%d"));
+        self.get_all(
+            "/hours/hours",
+            &q(&[
+                ("q[employee.id]", employee_id),
+                ("q[start_date][ge]", &from),
+                ("q[start_date][le]", &to),
+                ("sort", "-start_date"),
+            ]),
+        )
+    }
+
+    fn post_hours(&mut self, body: &Value) -> Result<Value> {
+        if self.dry_run {
+            return Ok(json!({"id": "hours:dry-run"}));
+        }
+        let v = Self::check(self.req(reqwest::Method::POST, "/hours/hours").json(body).send()?)?;
+        Ok(v.get("data").cloned().unwrap_or(v))
+    }
+
+    fn delete_hours(&mut self, id: &str) -> Result<()> {
+        if self.dry_run {
+            return Ok(());
+        }
+        Self::check(self.req(reqwest::Method::DELETE, &format!("/hours/hours/{id}")).send()?)?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- fake
+
+/// In-memory backend for tests and `--demo`.
+#[derive(Default)]
+pub struct FakeBackend {
+    pub projects: Vec<Project>,
+    pub services: Vec<(String, Service)>, // (project_id, service)
+    pub hours: Vec<Hour>,
+    pub posted: Vec<Value>,
+    pub deleted: Vec<String>,
+    pub delay: Option<Duration>,
+}
+
+fn wildcard_match(pattern: &str, value: &str) -> bool {
+    let (p, v) = (pattern.to_lowercase(), value.to_lowercase());
+    match p.strip_suffix('*') {
+        Some(prefix) => v.starts_with(prefix),
+        None => v == p,
+    }
+}
+
+impl FakeBackend {
+    fn nap(&self) {
+        if let Some(d) = self.delay {
+            std::thread::sleep(d);
+        }
+    }
+
+    pub fn demo() -> Self {
+        let org = |n: &str| Some(Named { id: format!("organization:{n}"), name: n.into() });
+        let p = |id: &str, num: &str, name: &str, o: &str| Project {
+            id: format!("project:{id}"),
+            name: name.into(),
+            project_number: num.into(),
+            end_date: None,
+            organization: org(o),
+        };
+        let ht = |id: &str, label: &str, billable: bool| ServiceHourType {
+            hourstype: HourType { id: format!("hourstype:{id}"), label: label.into(), kind: Some("normal".into()), color: None },
+            billable: Some(billable),
+        };
+        let s = |id: &str, name: &str, types: Vec<ServiceHourType>| Service {
+            id: format!("service:{id}"),
+            name: name.into(),
+            write_hours_end_date: None,
+            hour_types: types,
+        };
+        let projects = vec![
+            p("tech", "103-265", "Tech meeting", "Lab Digital B.V."),
+            p("rensa", "353-003", "Rensa - Development Fase", "Rensa"),
+            p("acme1", "400-001", "Acme - Webshop", "Acme"),
+            p("acme2", "400-002", "Acme - Operate & Optimise", "Acme"),
+            p("intern", "103-123", "Internal", "Lab Digital B.V."),
+        ];
+        let services = vec![
+            ("project:tech".into(), s("tech", "Tech meeting", vec![ht("be", "Backend developer", false), ht("fe", "Frontend developer", false)])),
+            ("project:rensa".into(), s("rensa-dev", "Development", vec![ht("be", "Backend developer", true), ht("fe", "Frontend developer", true)])),
+            ("project:rensa".into(), s("rensa-ops", "Hosting & support", vec![ht("be", "Backend developer", true)])),
+            ("project:acme1".into(), s("acme-build", "Build", vec![ht("be", "Backend developer", true)])),
+            ("project:acme2".into(), s("acme-oo", "Operate & Optimise", vec![ht("be", "Backend developer", true), ht("ops", "Cloud engineer", true)])),
+            ("project:intern".into(), s("intern", "Internal", vec![ht("int", "Intern", false)])),
+        ];
+        let today = chrono::Local::now().date_naive();
+        let mut hours = Vec::new();
+        let mk = |id: usize, d: NaiveDate, h: f64, note: &str, pid: &str, pname: &str, sid: &str, sname: &str, billable: bool| Hour {
+            id: format!("hours:{id}"),
+            note: note.into(),
+            hours: h,
+            start_date: format!("{} 00:00:00", d.format("%Y-%m-%d")),
+            project: Some(Named { id: format!("project:{pid}"), name: pname.into() }),
+            projectservice: Some(Named { id: format!("service:{sid}"), name: sname.into() }),
+            hourtype: Some(HourType { id: "hourstype:be".into(), label: "Backend developer".into(), kind: Some("normal".into()), color: None }),
+            billable: Some(billable),
+            locked: Some(false),
+            leave_id: None,
+            source: Some("timesheet".into()),
+        };
+        for back in 1..=10i64 {
+            let d = today - chrono::Duration::days(back);
+            use chrono::Datelike;
+            if d.weekday().number_from_monday() > 5 {
+                continue;
+            }
+            hours.push(mk(hours.len(), d, 6.5, "[RENSA] development", "rensa", "Rensa - Development Fase", "rensa-dev", "Development", true));
+            hours.push(mk(hours.len(), d, 1.0, "[TECH] tech sync", "tech", "Tech meeting", "tech", "Tech meeting", false));
+            hours.push(mk(hours.len(), d, 0.5, "[ACME] standup", "acme2", "Acme - Operate & Optimise", "acme-oo", "Operate & Optimise", true));
+        }
+        hours.push(mk(hours.len(), today, 2.0, "[RENSA] api work", "rensa", "Rensa - Development Fase", "rensa-dev", "Development", true));
+        FakeBackend { projects, services, hours, delay: Some(Duration::from_millis(250)), ..Default::default() }
+    }
+}
+
+impl Backend for FakeBackend {
+    fn employee(&mut self, name: &str) -> Result<Employee> {
+        self.nap();
+        Ok(Employee { id: "employee:me".into(), name: name.into() })
+    }
+
+    fn projects(&mut self, query: &Query) -> Result<Vec<Project>> {
+        self.nap();
+        Ok(self
+            .projects
+            .iter()
+            .filter(|p| {
+                query.iter().all(|(k, v)| match k.as_str() {
+                    "q[project_number]" => wildcard_match(v, &p.project_number),
+                    "q[name]" => wildcard_match(v, &p.name),
+                    "q[organization.name]" => wildcard_match(v, p.org()),
+                    _ => true,
+                })
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn services(&mut self, query: &Query) -> Result<Vec<Service>> {
+        self.nap();
+        let pid = query.iter().find(|(k, _)| k == "q[project_id]").map(|(_, v)| v.clone());
+        Ok(self
+            .services
+            .iter()
+            .filter(|(p, _)| pid.as_ref().is_none_or(|id| id == p))
+            .map(|(_, s)| s.clone())
+            .collect())
+    }
+
+    fn hours(&mut self, _employee_id: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Hour>> {
+        self.nap();
+        Ok(self
+            .hours
+            .iter()
+            .filter(|h| h.date().is_some_and(|d| d >= from && d <= to))
+            .cloned()
+            .collect())
+    }
+
+    fn post_hours(&mut self, body: &Value) -> Result<Value> {
+        self.nap();
+        self.posted.push(body.clone());
+        let s = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let pid = s("project_id");
+        let sid = s("projectservice_id");
+        let tid = s("type_id");
+        let pname = self.projects.iter().find(|p| p.id == pid).map(|p| p.name.clone()).unwrap_or_default();
+        let svc = self.services.iter().find(|(_, x)| x.id == sid).map(|(_, x)| x.clone()).unwrap_or_default();
+        let ht = svc.hour_types.iter().find(|t| t.hourstype.id == tid).cloned().unwrap_or_default();
+        let id = format!("hours:new{}", self.posted.len());
+        self.hours.push(Hour {
+            id: id.clone(),
+            note: s("note"),
+            hours: body.get("hours").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            start_date: format!("{} 00:00:00", s("start_date")),
+            project: Some(Named { id: pid, name: pname }),
+            projectservice: Some(Named { id: sid, name: svc.name.clone() }),
+            hourtype: Some(ht.hourstype.clone()),
+            billable: ht.billable,
+            locked: Some(false),
+            leave_id: None,
+            source: Some("timesheet".into()),
+        });
+        Ok(json!({ "id": id }))
+    }
+
+    fn delete_hours(&mut self, id: &str) -> Result<()> {
+        self.nap();
+        self.deleted.push(id.to_string());
+        self.hours.retain(|h| h.id != id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_matches_python() {
+        let d = NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
+        let v = hours_payload("employee:1", "project:2", "service:3", "hourstype:4", "[TECH] sync", d, 1.333333);
+        assert_eq!(
+            v,
+            json!({
+                "employee_id": "employee:1",
+                "project_id": "project:2",
+                "projectservice_id": "service:3",
+                "type_id": "hourstype:4",
+                "note": "[TECH] sync",
+                "source": "timesheet",
+                "start_date": "2026-11-12",
+                "hours": 1.33,
+                "is_time_defined": true,
+            })
+        );
+    }
+
+    #[test]
+    fn lenient_hour_row() {
+        let row = json!({
+            "id": "hours:1", "note": "[RENSA] dev", "hours": "6.5", "start_date": "2026-11-06 00:00:00",
+            "project": {"id": "project:1", "name": "Rensa", "organization": {"id": "o", "name": "R"}},
+            "projectservice": {"id": "019b0c44-60cb", "name": "Dev", "start_date": "2026-01-01"},
+            "type": {"id": "hourstype:1", "label": "Backend developer", "tariff": "0.000000", "type": "normal"},
+            "updated_at": "0000-00-00 00:00:00", "tariff": 0, "locked": false
+        });
+        let h: Hour = serde_json::from_value(row).unwrap();
+        assert_eq!(h.hours, 6.5);
+        assert_eq!(h.date(), NaiveDate::from_ymd_opt(2026, 11, 6));
+        assert_eq!(h.tag_and_summary(), Some(("RENSA".into(), "dev".into())));
+        assert!(h.editable());
+    }
+
+    #[test]
+    fn leave_is_not_editable() {
+        let row = json!({
+            "id": "hours:2", "note": "Christmas", "hours": 8, "start_date": "2026-12-25 08:30:00",
+            "source": "schedule", "type": {"id": "hourstype:x", "label": "Public holiday leave", "type": "leave"},
+            "leave_id": "leave:1", "locked": false
+        });
+        let h: Hour = serde_json::from_value(row).unwrap();
+        assert!(h.is_leave());
+        assert!(!h.editable());
+        assert_eq!(split_note("no tag here"), None);
+    }
+}

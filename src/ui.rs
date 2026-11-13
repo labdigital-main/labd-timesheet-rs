@@ -1,0 +1,764 @@
+//! Rendering.
+
+use crate::app::{App, DAY_TARGET, Level, Mode, Picker};
+use crate::hours::fmt_hm;
+use chrono::{Datelike, Duration, NaiveDate};
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{
+    Block, BorderType, Cell, Clear, List, ListItem, ListState, Padding, Paragraph, Row, Table, TableState,
+};
+use unicode_width::UnicodeWidthStr;
+
+const ACCENT: Color = Color::Cyan;
+const OK: Color = Color::Green;
+const WARN: Color = Color::Yellow;
+const ERR: Color = Color::Red;
+const DIM: Color = Color::DarkGray;
+const LEAVE: Color = Color::Magenta;
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub fn draw(f: &mut Frame, app: &App, tick: usize) {
+    let area = f.area();
+    let [header, week, entries, input, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(5),
+        Constraint::Min(4),
+        Constraint::Length(4),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    draw_header(f, app, header);
+    draw_week(f, app, week, tick);
+    draw_entries(f, app, entries, tick);
+    draw_input(f, app, input, tick);
+    draw_footer(f, app, footer, tick);
+    if matches!(app.mode, Mode::Normal) {
+        draw_dropdown(f, app, input);
+    }
+
+    match &app.mode {
+        Mode::Picker(p) => draw_picker(f, p, area),
+        Mode::ConfirmDelete(h) => {
+            let r = centered(area, 56, 7);
+            f.render_widget(Clear, r);
+            let text = Text::from(vec![
+                Line::from(vec![
+                    Span::styled(fmt_hm(h.hours), Style::new().bold()),
+                    Span::raw("  "),
+                    Span::raw(h.project_name().to_string()),
+                ]),
+                Line::from(Span::styled(h.note.clone(), Style::new().fg(DIM))),
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled(" y ", Style::new().fg(Color::Black).bg(ERR).bold()),
+                    Span::raw(" delete    "),
+                    Span::styled(" n ", Style::new().fg(Color::Black).bg(DIM).bold()),
+                    Span::raw(" keep"),
+                ]),
+            ]);
+            f.render_widget(
+                Paragraph::new(text).block(popup_block(" Delete entry? ", ERR)).alignment(Alignment::Center),
+                r,
+            );
+        }
+        Mode::Help => draw_help(f, area),
+        Mode::TagPrompt(tp) => draw_tag_prompt(f, app, tp, area),
+        Mode::Normal => {}
+    }
+}
+
+fn popup_block(title: &str, color: Color) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(color))
+        .title(Span::styled(title, Style::new().fg(color).bold()))
+        .padding(Padding::horizontal(1))
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width.saturating_sub(2));
+    let h = h.min(area.height.saturating_sub(2));
+    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+}
+
+fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    let bg = Style::new().bg(Color::Black);
+    f.render_widget(Block::new().style(bg), area);
+    let who = match &app.employee {
+        Some(e) => Span::styled(format!("  {}", e.name), Style::new().fg(Color::White)),
+        None if app.init_error => Span::styled("  offline", Style::new().fg(ERR)),
+        None => Span::styled("  connecting…", Style::new().fg(DIM)),
+    };
+    let mut left = vec![Span::styled(" ◷ timesheet ", Style::new().fg(Color::Black).bg(ACCENT).bold()), who];
+    if app.dry_run {
+        left.push(Span::styled("  DRY-RUN ", Style::new().fg(Color::Black).bg(WARN).bold()));
+    }
+    f.render_widget(Paragraph::new(Line::from(left)), area);
+
+    let rel = match (app.today - app.date).num_days() {
+        0 => "today".to_string(),
+        1 => "yesterday".to_string(),
+        n => format!("{n} days ago"),
+    };
+    let right = Line::from(vec![
+        Span::styled(app.date.format("%A %-d %B %Y").to_string(), Style::new().fg(Color::White).bold()),
+        Span::styled(format!("  {rel} "), Style::new().fg(DIM)),
+    ]);
+    f.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
+}
+
+fn day_totals(app: &App, d: NaiveDate) -> (f64, f64) {
+    let mut work = 0.0;
+    let mut leave = 0.0;
+    if let Some(w) = app.week_hours() {
+        for h in w.iter().filter(|h| h.date() == Some(d)) {
+            if h.is_leave() { leave += h.hours } else { work += h.hours }
+        }
+    }
+    (work, leave)
+}
+
+fn bar(width: usize, work: f64, leave: f64) -> Vec<Span<'static>> {
+    let scale = |h: f64| ((h / DAY_TARGET) * width as f64).round() as usize;
+    let w = scale(work).min(width);
+    let l = scale(leave).min(width - w);
+    let rest = width - w - l;
+    let work_color = if work + leave >= DAY_TARGET - 0.01 { OK } else { WARN };
+    vec![
+        Span::styled("━".repeat(w), Style::new().fg(work_color)),
+        Span::styled("━".repeat(l), Style::new().fg(LEAVE)),
+        Span::styled("─".repeat(rest), Style::new().fg(DIM)),
+    ]
+}
+
+fn draw_week(f: &mut Frame, app: &App, area: Rect, tick: usize) {
+    let monday = app.monday();
+    let (mut week_work, mut week_leave) = (0.0, 0.0);
+    for i in 0..7 {
+        let (w, l) = day_totals(app, monday + Duration::days(i));
+        week_work += w;
+        week_leave += l;
+    }
+    let total = week_work + week_leave;
+    let mut right = vec![Span::styled(format!(" {} ", fmt_hm(total)), Style::new().bold())];
+    right.push(Span::styled(format!("/ {} ", fmt_hm(DAY_TARGET * 5.0)), Style::new().fg(DIM)));
+    if app.loading_week() {
+        right.insert(0, Span::styled(SPINNER[tick % SPINNER.len()], Style::new().fg(ACCENT)));
+    }
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(DIM))
+        .title(Span::styled(format!(" week {} ", app.date.iso_week().week()), Style::new().fg(ACCENT).bold()))
+        .title(Line::from(right).right_aligned())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let cols = Layout::horizontal([Constraint::Ratio(1, 7); 7]).spacing(1).split(inner);
+    for (i, col) in cols.iter().enumerate() {
+        let d = monday + Duration::days(i as i64);
+        let (work, leave) = day_totals(app, d);
+        let selected = d == app.date;
+        let future = d > app.today;
+        let weekend = i >= 5;
+        let label = format!("{} {}", d.format("%a"), d.day());
+        let label_style = if selected {
+            Style::new().fg(Color::Black).bg(ACCENT).bold()
+        } else if d == app.today {
+            Style::new().fg(ACCENT).bold()
+        } else if weekend || future {
+            Style::new().fg(DIM)
+        } else {
+            Style::new()
+        };
+        let width = col.width as usize;
+        let label = format!("{label:^width$}");
+        let total = work + leave;
+        let amount = if total > 0.0 {
+            let color = if future || (leave > 0.0 && work == 0.0) {
+                LEAVE
+            } else if total >= DAY_TARGET - 0.01 {
+                OK
+            } else {
+                WARN
+            };
+            Span::styled(format!("{:^width$}", fmt_hm(total)), Style::new().fg(color).bold())
+        } else {
+            Span::styled(format!("{:^width$}", "·"), Style::new().fg(DIM))
+        };
+        let lines = vec![
+            Line::from(Span::styled(label, label_style)),
+            Line::from(bar(width, work, leave)),
+            Line::from(amount),
+        ];
+        f.render_widget(Paragraph::new(lines), *col);
+    }
+}
+
+fn draw_entries(f: &mut Frame, app: &App, area: Rect, tick: usize) {
+    let entries = app.day_entries();
+    let (work, leave) = day_totals(app, app.date);
+    let total = work + leave;
+    let status = if total >= DAY_TARGET - 0.01 {
+        Line::from(vec![
+            Span::styled(" ✓ ", Style::new().fg(OK).bold()),
+            Span::styled(format!("{} logged ", fmt_hm(total)), Style::new().fg(OK)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(format!(" {} logged", fmt_hm(total)), Style::new().bold()),
+            Span::styled(format!(" · {} to go ", fmt_hm(DAY_TARGET - total)), Style::new().fg(DIM)),
+        ])
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(DIM))
+        .title(Span::styled(format!(" {} ", app.date.format("%A %-d %b")), Style::new().fg(ACCENT).bold()))
+        .title(status.right_aligned())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if entries.is_empty() {
+        let msg = if app.week_hours().is_none() {
+            Line::from(vec![
+                Span::styled(SPINNER[tick % SPINNER.len()], Style::new().fg(ACCENT)),
+                Span::styled(" loading hours…", Style::new().fg(DIM)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("nothing logged yet — try ", Style::new().fg(DIM)),
+                Span::styled(example_line(app), Style::new().fg(ACCENT)),
+            ])
+        };
+        let y = inner.y + inner.height.saturating_sub(1) / 2;
+        f.render_widget(Paragraph::new(msg).alignment(Alignment::Center), Rect { y, height: 1, ..inner });
+        return;
+    }
+
+    let wide = inner.width >= 110;
+    let editing_id = app.editing.as_ref().map(|h| h.id.as_str());
+    let rows: Vec<Row> = entries
+        .iter()
+        .map(|h| {
+            let leave = h.is_leave();
+            let (tag, summary) = match h.tag_and_summary() {
+                Some((t, s)) => (t, s),
+                None => (app.tag_for_entry(h).map(|t| format!("{t}?")).unwrap_or_default(), h.note.clone()),
+            };
+            let badge = match (leave, h.billable) {
+                (true, _) => Span::styled("◆", Style::new().fg(LEAVE)),
+                (false, Some(true)) => Span::styled("●", Style::new().fg(OK)),
+                _ => Span::styled("○", Style::new().fg(DIM)),
+            };
+            let base = if leave { Style::new().fg(LEAVE).add_modifier(Modifier::ITALIC) } else { Style::new() };
+            let base = if Some(h.id.as_str()) == editing_id { base.fg(WARN) } else { base };
+            let hours = Cell::from(Line::from(fmt_hm(h.hours)).right_aligned()).style(base.bold());
+            let tag = Cell::from(Span::styled(tag, Style::new().fg(if leave { LEAVE } else { ACCENT }).bold()));
+            let mut cells = vec![hours, Cell::from(badge), tag];
+            if wide {
+                cells.push(Cell::from(h.project_name().to_string()).style(base));
+                cells.push(Cell::from(h.service_name().to_string()).style(base));
+                cells.push(Cell::from(h.type_label().to_string()).style(Style::new().fg(DIM)));
+            } else {
+                let proj = Line::from(vec![
+                    Span::styled(h.project_name().to_string(), base),
+                    Span::styled(format!(" › {}", h.service_name()), Style::new().fg(DIM)),
+                ]);
+                cells.push(Cell::from(proj));
+            }
+            cells.push(Cell::from(summary).style(base));
+            Row::new(cells)
+        })
+        .collect();
+
+    let widths: Vec<Constraint> = if wide {
+        vec![
+            Constraint::Length(5),
+            Constraint::Length(1),
+            Constraint::Length(9),
+            Constraint::Fill(3),
+            Constraint::Fill(3),
+            Constraint::Length(18),
+            Constraint::Fill(3),
+        ]
+    } else {
+        vec![Constraint::Length(5), Constraint::Length(1), Constraint::Length(9), Constraint::Fill(3), Constraint::Fill(2)]
+    };
+    let table = Table::new(rows, widths)
+        .column_spacing(1)
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("▌")
+        .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
+    let mut state = TableState::default().with_selected(app.selected);
+    f.render_stateful_widget(table, inner, &mut state);
+}
+
+fn example_line(app: &App) -> String {
+    match app.cache.tags_by_recency().first() {
+        Some(t) => {
+            let s = &app.cache.tags[*t].summary;
+            format!("{} 1.30 {}", t.to_lowercase(), if s.is_empty() { "what you did" } else { s }).trim().to_string()
+        }
+        None => "tech 1.30 code review".into(),
+    }
+}
+
+fn draw_input(f: &mut Frame, app: &App, area: Rect, tick: usize) {
+    let (title, color) = if app.editing.is_some() {
+        (" edit entry · esc to cancel ", WARN)
+    } else {
+        (" log hours ", ACCENT)
+    };
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(color))
+        .title(Span::styled(title, Style::new().fg(color).bold()))
+        .padding(Padding::horizontal(1));
+    if app.date != app.today {
+        block = block.title(
+            Line::from(Span::styled(format!(" on {} ", app.date.format("%a %-d %b")), Style::new().fg(WARN).bold()))
+                .right_aligned(),
+        );
+    }
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let text = app.input.text();
+    let prompt = "❯ ";
+    let mut spans = vec![Span::styled(prompt, Style::new().fg(color).bold())];
+    // colour the tag token
+    let trimmed_start = text.len() - text.trim_start().len();
+    let tag_end = text[trimmed_start..].find(char::is_whitespace).map(|i| i + trimmed_start).unwrap_or(text.len());
+    spans.push(Span::raw(text[..trimmed_start].to_string()));
+    spans.push(Span::styled(text[trimmed_start..tag_end].to_string(), Style::new().fg(ACCENT).bold()));
+    spans.push(Span::raw(text[tag_end..].to_string()));
+    if let Some(g) = app.ghost() {
+        spans.push(Span::styled(g, Style::new().fg(DIM)));
+    }
+    let input_line = Line::from(spans);
+
+    let preview = if let Some(b) = &app.busy {
+        Line::from(vec![
+            Span::styled(format!("{} ", SPINNER[tick % SPINNER.len()]), Style::new().fg(ACCENT)),
+            Span::raw(format!("{b}…")),
+        ])
+    } else {
+        preview_line(app)
+    };
+    f.render_widget(Paragraph::new(vec![input_line, preview]), inner);
+
+    if matches!(app.mode, Mode::Normal) {
+        let before: String = text.chars().take(app.input.cursor()).collect();
+        let x = inner.x + (prompt.width() + before.width()) as u16;
+        f.set_cursor_position(Position { x: x.min(inner.right().saturating_sub(1)), y: inner.y });
+    }
+}
+
+fn preview_line(app: &App) -> Line<'static> {
+    let dim = Style::new().fg(DIM);
+    let Some(p) = app.parsed() else {
+        return Line::from(vec![
+            Span::raw("tag hours [note]"),
+            Span::styled("   e.g. ", dim),
+            Span::styled(example_line(app), Style::new().fg(ACCENT)),
+            Span::styled("   ⇥ completes tags", dim),
+        ]);
+    };
+    let mut spans: Vec<Span> = vec![];
+    // while typing a tag, describe what tab-completion would give
+    let mut p = p;
+    if !p.tag_done
+        && !p.force
+        && !app.cache.tags.contains_key(&p.tag)
+        && let Some(c) = app.completions(&p.tag).into_iter().next()
+    {
+        spans.push(Span::styled("⇥ ", Style::new().fg(ACCENT)));
+        spans.push(Span::styled(format!("{c} "), Style::new().fg(ACCENT).bold()));
+        p.tag = c;
+    }
+    match &p.hours {
+        Some(Ok(h)) => spans.push(Span::styled(format!("{} ", fmt_hm(*h)), Style::new().fg(OK).bold())),
+        Some(Err(e)) => spans.push(Span::styled(format!("✗ {e}  "), Style::new().fg(ERR))),
+        None => {}
+    }
+    spans.push(Span::styled("→ ", dim));
+    if let Some(m) = app.memo(&p.tag).filter(|_| !p.force) {
+        let badge = match m.billable {
+            Some(true) => Span::styled("● ", Style::new().fg(OK)),
+            _ => Span::styled("○ ", dim),
+        };
+        spans.push(badge);
+        if !m.project.project_number.is_empty() {
+            spans.push(Span::styled(format!("{} ", m.project.project_number), dim));
+        }
+        spans.push(Span::styled(m.project.name.clone(), Style::new().bold()));
+        if let Some(q) = &p.service {
+            spans.extend(service_hint(app, &p.tag, q));
+        } else {
+            if let Some(s) = &m.service {
+                spans.push(Span::raw(format!(" › {}", s.name)));
+            }
+            if let Some(t) = &m.hourtype {
+                spans.push(Span::styled(format!(" › {}", t.label), dim));
+            }
+        }
+        if p.summary.is_empty() && !m.summary.is_empty() && p.hours.is_some() {
+            spans.push(Span::styled(format!("  “{}”", m.summary), dim.add_modifier(Modifier::ITALIC)));
+        }
+    } else if p.force {
+        spans.push(Span::styled(format!("{} · you'll choose project, service and type", p.tag), Style::new().fg(WARN)));
+    } else if let Some(lk) = app.lookups.get(&p.tag) {
+        if lk.fallback {
+            spans.push(Span::styled(format!("no project matches {} — you'll pick one", p.tag), Style::new().fg(WARN)));
+        } else if lk.candidates.len() == 1 {
+            let c = &lk.candidates[0];
+            spans.push(Span::styled(format!("{} ", c.project_number), dim));
+            spans.push(Span::styled(c.name.clone(), Style::new().bold()));
+            if let Some(q) = &p.service {
+                spans.extend(service_hint(app, &p.tag, q));
+            }
+            spans.push(Span::styled("  (new tag)", dim));
+        } else {
+            spans.push(Span::styled(format!("{} matches {} projects — you'll pick one", p.tag, lk.candidates.len()), Style::new().fg(WARN)));
+        }
+    } else {
+        let hint = match app.configured_number(&p.tag) {
+            Some(n) => format!("{} · project {n} (from config)", p.tag),
+            None => format!("{} · new tag, will search Simplicate", p.tag),
+        };
+        spans.push(Span::styled(hint, dim));
+    }
+    Line::from(spans)
+}
+
+/// Preview of a `tag/service` query.
+fn service_hint(app: &App, tag: &str, q: &str) -> Vec<Span<'static>> {
+    let Some(list) = app.open_services_for_tag(tag) else {
+        return vec![Span::styled(format!(" › {q}…"), Style::new().fg(DIM))];
+    };
+    let found = crate::complete::match_services(&list, q);
+    match found.len() {
+        0 => vec![Span::styled(format!(" › ✗ no service matches “{q}”"), Style::new().fg(ERR))],
+        1 => vec![Span::styled(format!(" › {}", found[0].name), Style::new().fg(ACCENT))],
+        n => vec![Span::styled(format!(" › {n} services match “{q}” — you'll pick"), Style::new().fg(WARN))],
+    }
+}
+
+fn draw_dropdown(f: &mut Frame, app: &App, input: Rect) {
+    let items = app.dropdown();
+    if items.is_empty() {
+        return;
+    }
+    let Some((start, _, tok)) = app.first_token() else { return };
+    let services = tok.contains('/');
+    let area = f.area();
+    // anchor under the first token, just above the input box
+    let x = input.x + 4 + start as u16;
+    let h = items.len() as u16 + 2;
+    let want = items.iter().map(|c| c.label.width() + c.detail.width() + 8).max().unwrap_or(30) as u16;
+    let w = want.clamp(36, 96).min(area.width.saturating_sub(x).max(20));
+    let x = x.min(area.width.saturating_sub(w));
+    let y = input.y.saturating_sub(h);
+    let r = Rect { x, y, width: w, height: h.min(input.y) };
+    if r.height < 3 {
+        return;
+    }
+    f.render_widget(Clear, r);
+    let title = if services {
+        let tag = tok.split('/').next().unwrap_or("").trim_end_matches('!').to_uppercase();
+        let name = app
+            .project_id_for_tag(&tag)
+            .and_then(|pid| app.memo(&tag).map(|m| m.project.name.clone()).or_else(|| app.open_projects.iter().find(|p| p.id == pid).map(|p| p.name.clone())))
+            .unwrap_or_default();
+        format!(" services · {name} ")
+    } else {
+        " tags & projects ".to_string()
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Span::styled(title, Style::new().fg(ACCENT)))
+        .title_bottom(Line::from(Span::styled(" ⇥ accept · ↑↓ choose · esc close ", Style::new().fg(DIM))).right_aligned());
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let rows: Vec<ListItem> = items
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let marker = if app.dd_sel.is_none() && i == 0 { "⇥ " } else { "  " };
+            let mut spans = vec![Span::styled(marker, Style::new().fg(DIM))];
+            match c.billable {
+                Some(true) => spans.push(Span::styled("● ", Style::new().fg(OK))),
+                Some(false) => spans.push(Span::styled("○ ", Style::new().fg(DIM))),
+                None if c.kind == crate::complete::Kind::Project => spans.push(Span::styled("+ ", Style::new().fg(DIM))),
+                None => spans.push(Span::raw("  ")),
+            }
+            let label_style = match c.kind {
+                crate::complete::Kind::Tag => Style::new().fg(ACCENT).bold(),
+                _ => Style::new(),
+            };
+            spans.push(Span::styled(c.label.clone(), label_style));
+            if !c.detail.is_empty() {
+                spans.push(Span::styled(format!("  {}", c.detail), Style::new().fg(DIM)));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let list = List::new(rows).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    let mut state = ListState::default().with_selected(app.dd_sel);
+    f.render_stateful_widget(list, inner, &mut state);
+}
+
+fn key_hint(k: &str, label: &str) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(format!(" {k} "), Style::new().fg(Color::Black).bg(Color::Gray)),
+        Span::styled(format!(" {label}  "), Style::new().fg(DIM)),
+    ]
+}
+
+fn draw_footer(f: &mut Frame, app: &App, area: Rect, _tick: usize) {
+    if let Some(t) = &app.toast
+        && t.at.elapsed().as_secs() < if t.level == Level::Error { 10 } else { 5 }
+    {
+        let (icon, color) = match t.level {
+            Level::Info => ("•", ACCENT),
+            Level::Success => ("✓", OK),
+            Level::Error => ("✗", ERR),
+        };
+        let line = Line::from(vec![
+            Span::styled(format!(" {icon} "), Style::new().fg(color).bold()),
+            Span::styled(t.text.clone(), Style::new().fg(color)),
+        ]);
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
+    let mut spans = vec![];
+    let hints: &[(&str, &str)] = if app.selected.is_some() {
+        &[("⏎", "edit"), ("^E", "edit"), ("^D", "delete"), ("esc", "deselect"), ("F1", "help")]
+    } else {
+        &[("⏎", "log"), ("PgUp/PgDn", "day"), ("^T", "today"), ("↑↓", "entries"), ("F1", "help"), ("esc", "quit")]
+    };
+    for (k, l) in hints {
+        spans.extend(key_hint(k, l));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_picker(f: &mut Frame, p: &Picker, area: Rect) {
+    let h = (p.items.len() as u16 + 6).clamp(9, 24);
+    let r = centered(area, 96, h);
+    f.render_widget(Clear, r);
+    let title = format!(" {} ", p.title);
+    let block = popup_block(&title, ACCENT)
+        .title(Line::from(Span::styled(format!(" choose {} ", p.subtitle), Style::new().fg(DIM))).right_aligned())
+        .title_bottom(
+            Line::from(Span::styled(" ↑↓ move · type to filter · ⏎ choose · esc cancel ", Style::new().fg(DIM))).centered(),
+        );
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let [filter, _, list] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+
+    let ftext = p.filter.text();
+    let fline = Line::from(vec![
+        Span::styled("filter ❯ ", Style::new().fg(ACCENT)),
+        Span::raw(ftext.clone()),
+        Span::styled(format!("   {}/{}", p.visible.len(), p.items.len()), Style::new().fg(DIM)),
+    ]);
+    f.render_widget(Paragraph::new(fline), filter);
+    f.set_cursor_position(Position { x: filter.x + 9 + ftext.width() as u16, y: filter.y });
+
+    let numbered = p.items.len() <= 9 && ftext.is_empty();
+    let items: Vec<ListItem> = p
+        .visible
+        .iter()
+        .enumerate()
+        .map(|(n, &i)| {
+            let it = &p.items[i];
+            let mut spans = vec![];
+            if numbered {
+                spans.push(Span::styled(format!("{} ", n + 1), Style::new().fg(DIM)));
+            }
+            match it.badge {
+                Some(true) => spans.push(Span::styled("● ", Style::new().fg(OK))),
+                Some(false) => spans.push(Span::styled("○ ", Style::new().fg(DIM))),
+                None => {}
+            }
+            spans.push(Span::styled(it.label.clone(), Style::new()));
+            if !it.detail.is_empty() {
+                spans.push(Span::styled(format!("  {}", it.detail), Style::new().fg(DIM)));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let list_w = List::new(items)
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD))
+        .highlight_symbol("▌ ");
+    let mut state = ListState::default().with_selected(if p.visible.is_empty() { None } else { Some(p.selected) });
+    f.render_stateful_widget(list_w, list, &mut state);
+}
+
+fn draw_tag_prompt(f: &mut Frame, app: &App, tp: &crate::app::TagPrompt, area: Rect) {
+    let r = centered(area, 66, 10);
+    f.render_widget(Clear, r);
+    let p = &tp.project;
+    let text = tp.input.text();
+    let preview = match app.validate_tag(&text, p) {
+        Ok(tag) => Line::from(vec![
+            Span::styled("adds ", Style::new().fg(DIM)),
+            Span::styled(format!("{tag}={}", p.project_number), Style::new().fg(OK)),
+            Span::styled(
+                if app.cfg.path.is_some() { " to ~/.timesheet" } else { " (demo: not saved)" },
+                Style::new().fg(DIM),
+            ),
+        ]),
+        Err(_) if text.is_empty() => Line::from(Span::styled("a short word you'll type to log on this project", Style::new().fg(DIM))),
+        Err(e) => Line::from(Span::styled(format!("✗ {e}"), Style::new().fg(ERR))),
+    };
+    let skip = if tp.from_draft { " log without a tag" } else { " cancel" };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(format!("{}  ", p.project_number), Style::new().fg(DIM)),
+            Span::styled(p.name.clone(), Style::new().bold()),
+        ]),
+        Line::from(Span::styled(p.org().to_string(), Style::new().fg(DIM))),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("tag ❯ ", Style::new().fg(ACCENT).bold()),
+            Span::styled(text.clone(), Style::new().fg(ACCENT).bold()),
+        ]),
+        tp.error.as_ref().map_or(preview, |e| Line::from(Span::styled(format!("✗ {e}"), Style::new().fg(ERR)))),
+        Line::raw(""),
+        Line::from(
+            [key_hint("⏎", "save tag"), key_hint("esc", skip.trim())].concat(),
+        ),
+    ];
+    let block = popup_block(" This project has no tag yet ", ACCENT);
+    let inner = block.inner(r);
+    f.render_widget(Paragraph::new(lines).block(block), r);
+    let before: String = text.chars().take(tp.input.cursor()).collect();
+    f.set_cursor_position(Position { x: inner.x + 6 + before.width() as u16, y: inner.y + 3 });
+}
+
+fn draw_help(f: &mut Frame, area: Rect) {
+    let r = centered(area, 70, 24);
+    f.render_widget(Clear, r);
+    let k = |k: &str, d: &str| {
+        Line::from(vec![
+            Span::styled(format!("{}{k}  ", " ".repeat(16usize.saturating_sub(k.width()))), Style::new().fg(ACCENT).bold()),
+            Span::raw(d.to_string()),
+        ])
+    };
+    let h = |t: &str| Line::from(Span::styled(t.to_string(), Style::new().fg(WARN).bold()));
+    let lines = vec![
+        h("logging"),
+        k("tag hours note", "e.g. rensa 7.30 development  ·  note optional"),
+        k("tag! …  / ⌥⏎", "choose project, service and type again"),
+        k("⇥  ↑↓", "complete tag or project (dropdown)"),
+        k("tag/service …", "log on a specific service, e.g. rensa/hosting 1"),
+        Line::raw(""),
+        h("hours"),
+        k("1  1.30  1:30", "1h · 1h30 · 1h30"),
+        k(".20  20  90m", "20 min · 20 min · 1h30   (1.5 = 1h05)"),
+        Line::raw(""),
+        h("navigation"),
+        k("PgUp PgDn  ⌥←→", "previous / next day"),
+        k("⌥↑ ⌥↓", "previous / next week"),
+        k("^T", "today"),
+        k("↑ ↓", "select entry"),
+        k("⏎  ^E", "edit selected entry"),
+        k("^D", "delete selected entry"),
+        k("^R", "refresh from Simplicate"),
+        k("esc  ^C", "cancel / quit"),
+    ];
+    f.render_widget(Paragraph::new(lines).block(popup_block(" help ", ACCENT)), r);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::FakeBackend;
+    use crate::app::App;
+    use crate::cache::Cache;
+    use crate::config::Config;
+    use crate::worker::{self, Event};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn app() -> (App, FakeBackend) {
+        let mut cfg = Config::default();
+        cfg.user = "Jane Doe".into();
+        let mut b = FakeBackend::demo();
+        b.delay = None;
+        let mut app = App::new(cfg, Cache::default(), chrono::Local::now().date_naive());
+        while !app.outbox.is_empty() {
+            for job in app.outbox.drain(..).collect::<Vec<_>>() {
+                let ev = worker::run(&mut b, &app.cfg, job.clone()).unwrap_or_else(|e| Event::Failed { job, error: e.to_string() });
+                app.on_event(ev);
+            }
+        }
+        (app, b)
+    }
+
+    pub fn dump(app: &App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, app, 0)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let mut s = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    #[test]
+    fn renders_at_80x24_and_wide() {
+        let (mut app, _) = app();
+        app.input.set("rensa 1.30");
+        let small = dump(&app, 80, 24);
+        assert!(small.contains("Jane Doe"));
+        assert!(small.contains("RENSA"));
+        assert!(small.contains("1:30"));
+        let wide = dump(&app, 140, 30);
+        assert!(wide.contains("Backend developer"));
+        if std::env::var("DUMP").is_ok() {
+            println!("{small}\n{wide}");
+        }
+    }
+
+    #[test]
+    fn renders_picker() {
+        let (mut app, _) = app();
+        app.cache.tags.remove("ACME");
+        app.input.set("acme 1");
+        app.submit();
+        let mut b = FakeBackend::demo();
+        b.delay = None;
+        while !app.outbox.is_empty() {
+            for job in app.outbox.drain(..).collect::<Vec<_>>() {
+                let ev = worker::run(&mut b, &app.cfg, job.clone()).unwrap();
+                app.on_event(ev);
+            }
+        }
+        let s = dump(&app, 80, 24);
+        assert!(s.contains("ACME matches 2 projects"));
+        if std::env::var("DUMP").is_ok() {
+            println!("{s}");
+        }
+    }
+
+    #[test]
+    fn tiny_terminal_does_not_panic() {
+        let (app, _) = app();
+        for (w, h) in [(20, 5), (40, 10), (1, 1)] {
+            dump(&app, w, h);
+        }
+    }
+}

@@ -1,0 +1,1661 @@
+//! Application state and the submit -> resolve -> pick -> post state machine.
+//!
+//! The app never performs IO itself: it pushes `Job`s to `outbox` and reacts
+//! to `Event`s, which keeps it fully testable without a terminal or network.
+
+use crate::api::{Employee, Hour, Named, Project, Service, ServiceHourType, hours_payload};
+use crate::cache::{Cache, Stats, TagMemo};
+use crate::config::Config;
+use crate::hours::{fmt_hm, parse_hours};
+use crate::input::LineInput;
+use crate::resolve::{ProjectLookup, service_open};
+use crate::worker::{Event, Job, JobKind};
+use chrono::{Datelike, Duration, NaiveDate};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use fuzzy_matcher::FuzzyMatcher;
+use fuzzy_matcher::skim::SkimMatcherV2;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+pub const MAX_DAYS_BACK: i64 = 60;
+pub const DAY_TARGET: f64 = 8.0;
+
+// ---------------------------------------------------------------- input parsing
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parsed {
+    pub tag: String,
+    /// `tag!` -> always show pickers
+    pub force: bool,
+    pub hours: Option<Result<f64, String>>,
+    pub summary: String,
+    /// whether the user finished typing the tag (typed a space or `/` after it)
+    pub tag_done: bool,
+    /// `tag/service` -> service query
+    pub service: Option<String>,
+}
+
+pub fn parse_line(text: &str, cfg: &Config) -> Option<Parsed> {
+    let trimmed = text.trim_start();
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let token = parts.next().filter(|s| !s.is_empty())?;
+    let rest = parts.next();
+    let force = token.ends_with('!');
+    let (raw_tag, service) = match token.split_once('/') {
+        Some((t, s)) => (t, Some(s.trim_end_matches('!').to_string()).filter(|s| !s.is_empty())),
+        None => (token, None),
+    };
+    let force = force || raw_tag.ends_with('!');
+    let raw_tag = raw_tag.trim_end_matches('!');
+    let mut tag = raw_tag.to_uppercase();
+    if let Some(t) = cfg.tickets.get(&tag) {
+        tag = t.clone();
+    }
+    let (hours, summary) = match rest.map(str::trim_start) {
+        Some(r) if !r.is_empty() => {
+            let mut p = r.splitn(2, char::is_whitespace);
+            let h = p.next().unwrap_or_default();
+            (Some(parse_hours(h)), p.next().unwrap_or_default().trim().to_string())
+        }
+        _ => (None, String::new()),
+    };
+    let tag_done = rest.is_some() || token.contains('/');
+    Some(Parsed { tag, force, hours, summary, tag_done, service })
+}
+
+pub fn make_note(tag: &str, summary: &str) -> String {
+    if summary.is_empty() { format!("[{tag}]") } else { format!("[{tag}] {summary}") }
+}
+
+pub fn monday_of(d: NaiveDate) -> NaiveDate {
+    d - Duration::days(d.weekday().num_days_from_monday() as i64)
+}
+
+// ---------------------------------------------------------------- picker
+
+#[derive(Debug, Clone)]
+pub struct PickItem {
+    pub label: String,
+    pub detail: String,
+    pub badge: Option<bool>, // billable marker
+}
+
+#[derive(Debug, Clone)]
+pub enum PickData {
+    Projects(Vec<Project>),
+    Services(Vec<Service>),
+    Types(Vec<ServiceHourType>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Picker {
+    pub title: String,
+    pub subtitle: String,
+    pub items: Vec<PickItem>,
+    pub data: PickData,
+    pub filter: LineInput,
+    pub visible: Vec<usize>,
+    pub selected: usize,
+}
+
+impl Picker {
+    fn new(title: String, subtitle: String, items: Vec<PickItem>, data: PickData, preselect: Option<usize>) -> Self {
+        let mut p = Picker {
+            title,
+            subtitle,
+            visible: (0..items.len()).collect(),
+            items,
+            data,
+            filter: LineInput::default(),
+            selected: 0,
+        };
+        if let Some(i) = preselect {
+            p.selected = p.visible.iter().position(|v| *v == i).unwrap_or(0);
+        }
+        p
+    }
+
+    pub fn refilter(&mut self) {
+        let f = self.filter.text();
+        if f.trim().is_empty() {
+            self.visible = (0..self.items.len()).collect();
+        } else {
+            let m = SkimMatcherV2::default();
+            let mut scored: Vec<(i64, usize)> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, it)| m.fuzzy_match(&format!("{} {}", it.label, it.detail), f.trim()).map(|s| (s, i)))
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            self.visible = scored.into_iter().map(|(_, i)| i).collect();
+        }
+        self.selected = 0;
+    }
+
+    pub fn current(&self) -> Option<usize> {
+        self.visible.get(self.selected).copied()
+    }
+}
+
+// ---------------------------------------------------------------- state
+
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub tag: String,
+    pub hours: f64,
+    pub summary: String,
+    pub date: NaiveDate,
+    pub force: bool,
+    pub replace: Option<String>,
+    pub project: Option<Project>,
+    pub service: Option<Service>,
+    pub hourtype: Option<ServiceHourType>,
+    /// preferred service / type ids (from an entry being edited)
+    pub prefer_service: Option<String>,
+    pub prefer_type: Option<String>,
+    /// `tag/service` query
+    pub service_query: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Mode {
+    Normal,
+    Picker(Picker),
+    ConfirmDelete(Hour),
+    TagPrompt(TagPrompt),
+    Help,
+}
+
+/// Asking a tag for a project that has none yet.
+#[derive(Debug, Clone)]
+pub struct TagPrompt {
+    pub project: Project,
+    pub input: LineInput,
+    pub error: Option<String>,
+    /// asked while logging an entry (else: from the completion dropdown)
+    pub from_draft: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Level {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub level: Level,
+    pub text: String,
+    pub at: Instant,
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub cache: Cache,
+    pub stats: Stats,
+    pub today: NaiveDate,
+    pub date: NaiveDate,
+    pub employee: Option<Employee>,
+    pub init_error: bool,
+    pub weeks: HashMap<NaiveDate, Vec<Hour>>,
+    pub lookups: HashMap<String, ProjectLookup>,
+    pub services: HashMap<String, Vec<Service>>,
+    pub input: LineInput,
+    pub selected: Option<usize>,
+    pub mode: Mode,
+    pub draft: Option<Draft>,
+    pub editing: Option<Hour>,
+    pub busy: Option<String>,
+    pub toast: Option<Toast>,
+    pub inflight: HashSet<String>,
+    pub outbox: Vec<Job>,
+    /// open projects, for completion
+    pub open_projects: Vec<Project>,
+    /// highlighted dropdown item (None: nothing chosen yet, Tab takes the first)
+    pub dd_sel: Option<usize>,
+    /// token for which the dropdown was closed with esc
+    pub dd_dismissed: Option<String>,
+    /// keys typed while an entry is being posted, replayed afterwards
+    pub typeahead: Vec<KeyEvent>,
+    pub dry_run: bool,
+    pub quit: bool,
+}
+
+fn job_key(job: &Job) -> String {
+    match job {
+        Job::Init { .. } => "init".into(),
+        Job::Week { monday, .. } => format!("week:{monday}"),
+        Job::Lookup { tag, .. } => format!("lookup:{tag}"),
+        Job::Services { project_id, .. } => format!("services:{project_id}"),
+        Job::Post { .. } => "post".into(),
+        Job::Delete { id } => format!("delete:{id}"),
+        Job::OpenProjects { .. } => "open_projects".into(),
+        Job::SetConfig(_) => "config".into(),
+    }
+}
+
+impl App {
+    pub fn new(cfg: Config, cache: Cache, today: NaiveDate) -> Self {
+        let mut app = App {
+            cfg,
+            cache,
+            stats: Stats::default(),
+            today,
+            date: today,
+            employee: None,
+            init_error: false,
+            weeks: HashMap::new(),
+            lookups: HashMap::new(),
+            services: HashMap::new(),
+            input: LineInput::default(),
+            selected: None,
+            mode: Mode::Normal,
+            draft: None,
+            editing: None,
+            busy: None,
+            toast: None,
+            inflight: HashSet::new(),
+            outbox: Vec::new(),
+            open_projects: Vec::new(),
+            dd_sel: None,
+            dd_dismissed: None,
+            typeahead: Vec::new(),
+            dry_run: false,
+            quit: false,
+        };
+        app.send(Job::Init { from: today - Duration::days(MAX_DAYS_BACK), to: today });
+        app
+    }
+
+    fn send(&mut self, job: Job) {
+        // config updates are never de-duplicated
+        if matches!(job, Job::SetConfig(_)) || self.inflight.insert(job_key(&job)) {
+            self.outbox.push(job);
+        }
+    }
+
+    pub fn toast(&mut self, level: Level, text: impl Into<String>) {
+        self.toast = Some(Toast { level, text: text.into(), at: Instant::now() });
+    }
+
+    // ------------------------------------------------------------ views
+
+    pub fn monday(&self) -> NaiveDate {
+        monday_of(self.date)
+    }
+
+    pub fn week_hours(&self) -> Option<&Vec<Hour>> {
+        self.weeks.get(&self.monday())
+    }
+
+    pub fn day_entries(&self) -> Vec<&Hour> {
+        self.week_hours()
+            .map(|w| w.iter().filter(|h| h.date() == Some(self.date)).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn selected_entry(&self) -> Option<&Hour> {
+        let entries = self.day_entries();
+        self.selected.and_then(|i| entries.get(i).copied())
+    }
+
+    pub fn loading_week(&self) -> bool {
+        self.inflight.contains(&format!("week:{}", self.monday()))
+    }
+
+    pub fn parsed(&self) -> Option<Parsed> {
+        parse_line(&self.input.text(), &self.cfg)
+    }
+
+    /// Tag of an existing entry: from its note, else a known tag for its project.
+    pub fn tag_for_entry(&self, h: &Hour) -> Option<String> {
+        if let Some((tag, _)) = h.tag_and_summary() {
+            return Some(tag);
+        }
+        let pid = h.project.as_ref()?.id.as_str();
+        self.cache
+            .tags_by_recency()
+            .into_iter()
+            .find(|t| self.cache.tags[*t].project.id == pid)
+            .cloned()
+    }
+
+    /// Completion candidates for `prefix` (uppercased), most recent first.
+    pub fn completions(&self, prefix: &str) -> Vec<String> {
+        let prefix = prefix.to_uppercase();
+        if prefix.is_empty() {
+            return vec![];
+        }
+        let mut out: Vec<String> = self.cache.tags_by_recency().into_iter().cloned().collect();
+        let mut cfg_tags: Vec<&String> = self.cfg.known_tags().collect();
+        cfg_tags.sort();
+        for t in cfg_tags {
+            if !out.contains(t) {
+                out.push(t.clone());
+            }
+        }
+        out.retain(|t| t.starts_with(&prefix) && *t != prefix);
+        out
+    }
+
+    /// Ghost text completing the tag while typing it.
+    pub fn ghost(&self) -> Option<String> {
+        let text = self.input.text();
+        if !self.input.at_end() || text.is_empty() || text.contains(char::is_whitespace) || text.ends_with('!') {
+            return None;
+        }
+        let first = self.completions(&text).into_iter().next()?;
+        Some(first[text.len()..].to_lowercase())
+    }
+
+    // ------------------------------------------------------------ events
+
+    pub fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Ready { employee, history } => {
+                self.inflight.remove("init");
+                self.init_error = false;
+                self.cache.seed(&history);
+                self.stats = Stats::from_history(&history);
+                // history covers the current week up to today; still load the
+                // full week (scheduled leave later this week)
+                self.employee = Some(employee);
+                self.load_week(true);
+                self.send(Job::OpenProjects { date: self.today });
+                self.advance();
+            }
+            Event::Week { monday, hours } => {
+                self.inflight.remove(&format!("week:{monday}"));
+                self.weeks.insert(monday, hours);
+                self.clamp_selection();
+            }
+            Event::Lookup { tag, result } => {
+                self.inflight.remove(&format!("lookup:{tag}"));
+                // prefetch services when the match is unambiguous
+                if !result.fallback && result.candidates.len() == 1 && self.draft.is_none() {
+                    let pid = result.candidates[0].id.clone();
+                    self.prefetch_services(&pid);
+                }
+                self.lookups.insert(tag, result);
+                self.advance();
+            }
+            Event::Noop => {}
+            Event::OpenProjects { projects } => {
+                self.inflight.remove("open_projects");
+                self.open_projects = projects;
+            }
+            Event::Services { project_id, services } => {
+                self.inflight.remove(&format!("services:{project_id}"));
+                self.services.insert(project_id, services);
+                self.advance();
+            }
+            Event::Posted { replaced } => {
+                self.inflight.remove("post");
+                self.busy = None;
+                if let Some(d) = self.draft.take() {
+                    self.remember(&d);
+                    let what = format!(
+                        "{} on {} · {}",
+                        fmt_hm(d.hours),
+                        d.tag,
+                        d.service.as_ref().map(|s| s.name.as_str()).unwrap_or("")
+                    );
+                    let prefix = if self.dry_run { "dry-run: would log" } else { "logged" };
+                    match replaced {
+                        Some(Err(e)) => self.toast(Level::Error, format!("{prefix} {what}, but removing the old entry failed: {e}")),
+                        Some(Ok(())) => self.toast(Level::Success, format!("updated: {what}")),
+                        None => self.toast(Level::Success, format!("{prefix} {what}")),
+                    }
+                    self.input.clear();
+                    self.editing = None;
+                    // jump to the day we logged on and refresh it
+                    self.date = d.date;
+                    self.selected = None;
+                }
+                self.load_week(true);
+                for k in std::mem::take(&mut self.typeahead) {
+                    self.on_key(k);
+                }
+            }
+            Event::Deleted { id } => {
+                self.inflight.remove(&format!("delete:{id}"));
+                self.busy = None;
+                self.toast(Level::Success, if self.dry_run { "dry-run: would delete entry" } else { "entry deleted" });
+                self.load_week(true);
+            }
+            Event::Failed { job, error } => {
+                self.inflight.remove(&job_key(&job));
+                let kind = job.kind();
+                match kind {
+                    JobKind::Init => {
+                        self.init_error = true;
+                        self.toast(Level::Error, format!("cannot connect to Simplicate: {error} — ^R to retry"));
+                    }
+                    JobKind::Week => self.toast(Level::Error, format!("loading hours failed: {error}")),
+                    JobKind::OpenProjects | JobKind::SetConfig => {} // only used for completion
+                    JobKind::Delete => {
+                        self.busy = None;
+                        self.toast(Level::Error, format!("delete failed: {error}"));
+                    }
+                    JobKind::Lookup | JobKind::Services | JobKind::Post => {
+                        if let Some(d) = self.draft.take() {
+                            self.busy = None;
+                            self.typeahead.clear();
+                            if kind == JobKind::Post {
+                                // like the python tool: forget cached choices for this tag
+                                self.cache.forget(&d.tag);
+                                self.lookups.remove(&d.tag);
+                                if let Some(p) = &d.project {
+                                    self.services.remove(&p.id);
+                                    self.cache.project_service.remove(&p.id);
+                                }
+                                self.cache.save();
+                                self.toast(Level::Error, format!("submission failed: {error} — cached choices for {} reset", d.tag));
+                            } else {
+                                self.toast(Level::Error, format!("lookup failed: {error}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn load_week(&mut self, force: bool) {
+        let Some(emp) = &self.employee else { return };
+        let monday = self.monday();
+        if force || !self.weeks.contains_key(&monday) {
+            let employee_id = emp.id.clone();
+            self.send(Job::Week { employee_id, monday });
+        }
+    }
+
+    fn prefetch_services(&mut self, project_id: &str) {
+        if !self.services.contains_key(project_id) {
+            self.send(Job::Services { project_id: project_id.to_string() });
+        }
+    }
+
+    /// Warm caches while the user is still typing.
+    pub(crate) fn prefetch(&mut self) {
+        if self.draft.is_some() {
+            return;
+        }
+        let Some(p) = self.parsed() else { return };
+        if !p.tag_done || p.tag.is_empty() {
+            return;
+        }
+        if let Some(m) = self.memo(&p.tag) {
+            let pid = m.project.id.clone();
+            self.prefetch_services(&pid);
+        } else if !self.lookups.contains_key(&p.tag) && self.employee.is_some() {
+            self.send(Job::Lookup { tag: p.tag.clone(), date: self.date });
+        }
+    }
+
+    /// Project number configured for a tag (after alias), if any.
+    pub fn configured_number(&self, tag: &str) -> Option<&String> {
+        let key = self.cfg.aliases.get(tag).map(String::as_str).unwrap_or(tag);
+        self.cfg.project_numbers.get(key)
+    }
+
+    /// Remembered choices for `tag` — unless the config points the tag at a
+    /// different project (config always wins, like the python tool).
+    pub fn memo(&self, tag: &str) -> Option<&TagMemo> {
+        let m = self.cache.tags.get(tag)?;
+        match self.configured_number(tag) {
+            None => Some(m),
+            Some(n) if m.project.project_number == *n => Some(m),
+            Some(_) => match self.lookups.get(tag) {
+                Some(lk) if !lk.fallback && lk.candidates.len() == 1 && lk.candidates[0].id == m.project.id => Some(m),
+                _ => None,
+            },
+        }
+    }
+
+    fn remember(&mut self, d: &Draft) {
+        let (Some(project), Some(service), Some(ht)) = (&d.project, &d.service, &d.hourtype) else { return };
+        let old_summary = self.cache.tags.get(&d.tag).map(|m| m.summary.clone()).unwrap_or_default();
+        let memo = TagMemo {
+            project: project.clone(),
+            service: Some(Named { id: service.id.clone(), name: service.name.clone() }),
+            hourtype: Some(ht.hourstype.clone()),
+            billable: ht.billable,
+            summary: if d.summary.is_empty() { old_summary } else { d.summary.clone() },
+            used: chrono::Utc::now().timestamp(),
+        };
+        self.cache.tags.insert(d.tag.clone(), memo);
+        self.cache.project_service.insert(project.id.clone(), service.id.clone());
+        self.cache.save();
+    }
+
+    // ------------------------------------------------------------ submit flow
+
+    pub fn submit(&mut self) {
+        if self.draft.is_some() {
+            self.toast(Level::Info, "still working on the previous entry…");
+            return;
+        }
+        let Some(p) = self.parsed() else { return };
+        let hours = match p.hours {
+            None => {
+                self.toast(Level::Error, format!("how many hours on {}? e.g. `{} 1.30 what you did`", p.tag, p.tag.to_lowercase()));
+                return;
+            }
+            Some(Err(e)) => {
+                self.toast(Level::Error, e);
+                return;
+            }
+            Some(Ok(h)) => h,
+        };
+        let summary = if p.summary.is_empty() {
+            self.cache.tags.get(&p.tag).map(|m| m.summary.clone()).unwrap_or_default()
+        } else {
+            p.summary.clone()
+        };
+        let mut draft = Draft {
+            tag: p.tag.clone(),
+            hours,
+            summary,
+            date: self.date,
+            force: p.force,
+            replace: None,
+            project: None,
+            service: None,
+            hourtype: None,
+            prefer_service: None,
+            prefer_type: None,
+            service_query: p.service.clone(),
+        };
+        if let Some(old) = &self.editing {
+            draft.replace = Some(old.id.clone());
+            // keep project/service/type of the edited entry if the tag is unchanged
+            if self.tag_for_entry(old).as_deref() == Some(p.tag.as_str())
+                && !p.force
+                && let Some(proj) = &old.project
+            {
+                draft.project = Some(Project { id: proj.id.clone(), name: proj.name.clone(), ..Default::default() });
+                draft.prefer_service = old.projectservice.as_ref().map(|s| s.id.clone());
+                draft.prefer_type = old.hourtype.as_ref().map(|t| t.id.clone());
+            }
+        }
+        self.draft = Some(draft);
+        self.advance();
+    }
+
+    fn cancel_draft(&mut self, why: &str) {
+        self.draft = None;
+        self.busy = None;
+        self.mode = Mode::Normal;
+        if !why.is_empty() {
+            self.toast(Level::Info, why.to_string());
+        }
+    }
+
+    /// Drive the draft forward as far as possible without asking.
+    pub fn advance(&mut self) {
+        loop {
+            let Some(d) = self.draft.clone() else { return };
+            let memo = self.cache.tags.get(&d.tag).cloned();
+
+            // 1. project
+            if d.project.is_none() {
+                if !d.force && let Some(m) = self.memo(&d.tag) {
+                    let project = m.project.clone();
+                    self.draft.as_mut().unwrap().project = Some(project);
+                    continue;
+                }
+                let Some(lk) = self.lookups.get(&d.tag) else {
+                    if self.employee.is_some() {
+                        self.send(Job::Lookup { tag: d.tag.clone(), date: d.date });
+                    }
+                    self.busy = Some(format!("looking up {} in Simplicate", d.tag));
+                    return;
+                };
+                if !lk.fallback && lk.candidates.len() == 1 {
+                    self.draft.as_mut().unwrap().project = Some(lk.candidates[0].clone());
+                    continue;
+                }
+                if lk.candidates.is_empty() {
+                    self.cancel_draft("no open projects found");
+                    return;
+                }
+                let mut projects = lk.candidates.clone();
+                // recently used projects first
+                let rank = |p: &Project| self.stats.recent_projects.iter().position(|r| *r == p.id).unwrap_or(usize::MAX);
+                projects.sort_by_key(|p| (rank(p), p.project_number.clone()));
+                let pre = memo.as_ref().and_then(|m| projects.iter().position(|p| p.id == m.project.id));
+                let items = projects
+                    .iter()
+                    .map(|p| PickItem { label: format!("{}  {}", p.project_number, p.name), detail: p.org().to_string(), badge: None })
+                    .collect();
+                let title = if lk.fallback {
+                    format!("No project matches {} — pick one", d.tag)
+                } else {
+                    format!("{} matches {} projects", d.tag, projects.len())
+                };
+                self.open_picker(Picker::new(title, "project".into(), items, PickData::Projects(projects), pre));
+                return;
+            }
+            let project = d.project.clone().unwrap();
+
+            // 2. service
+            if d.service.is_none() {
+                let Some(all) = self.services.get(&project.id) else {
+                    self.send(Job::Services { project_id: project.id.clone() });
+                    self.busy = Some(format!("loading services of {}", project.name));
+                    return;
+                };
+                let list: Vec<Service> =
+                    all.iter().filter(|s| !s.hour_types.is_empty() && service_open(s, d.date)).cloned().collect();
+                if list.is_empty() {
+                    self.cache.forget(&d.tag);
+                    self.cancel_draft(&format!("{} has no services open for hours on {}", project.name, d.date.format("%d %b")));
+                    if let Some(t) = &mut self.toast {
+                        t.level = Level::Error;
+                    }
+                    return;
+                }
+                if let Some(q) = &d.service_query {
+                    let found = crate::complete::match_services(&list, q);
+                    if found.len() == 1 {
+                        self.draft.as_mut().unwrap().service = Some(found[0].clone());
+                        continue;
+                    }
+                    if found.is_empty() {
+                        self.cancel_draft(&format!("no service of {} matches “{q}”", project.name));
+                        if let Some(t) = &mut self.toast {
+                            t.level = Level::Error;
+                        }
+                        return;
+                    }
+                    let items = found
+                        .iter()
+                        .map(|s| PickItem {
+                            label: s.name.clone(),
+                            detail: s.hour_types.iter().map(|t| t.hourstype.label.as_str()).collect::<Vec<_>>().join(", "),
+                            badge: Some(s.hour_types.iter().any(|t| t.billable.unwrap_or(false))),
+                        })
+                        .collect();
+                    let title = format!("{} services of {} match “{q}”", found.len(), project.name);
+                    self.open_picker(Picker::new(title, "service".into(), items, PickData::Services(found), None));
+                    return;
+                }
+                let preferred = d
+                    .prefer_service
+                    .clone()
+                    .or_else(|| memo.as_ref().filter(|m| m.project.id == project.id).and_then(|m| m.service.as_ref().map(|s| s.id.clone())))
+                    .or_else(|| self.cache.project_service.get(&project.id).cloned());
+                let pre = preferred.and_then(|id| list.iter().position(|s| s.id == id));
+                if list.len() == 1 || (!d.force && pre.is_some()) {
+                    let pick = list[pre.unwrap_or(0)].clone();
+                    self.draft.as_mut().unwrap().service = Some(pick);
+                    continue;
+                }
+                let items = list
+                    .iter()
+                    .map(|s| PickItem {
+                        label: s.name.clone(),
+                        detail: s.hour_types.iter().map(|t| t.hourstype.label.as_str()).collect::<Vec<_>>().join(", "),
+                        badge: Some(s.hour_types.iter().any(|t| t.billable.unwrap_or(false))),
+                    })
+                    .collect();
+                let title = format!("Service for {} · {}", d.tag, project.name);
+                self.open_picker(Picker::new(title, "service".into(), items, PickData::Services(list), pre));
+                return;
+            }
+            let service = d.service.clone().unwrap();
+
+            // 3. hour type
+            if d.hourtype.is_none() {
+                let list = service.hour_types.clone();
+                let ids: Vec<&str> = list.iter().map(|t| t.hourstype.id.as_str()).collect();
+                let preferred = d
+                    .prefer_type
+                    .as_deref()
+                    .filter(|id| ids.contains(id))
+                    .or_else(|| memo.as_ref().and_then(|m| m.hourtype.as_ref()).map(|t| t.id.as_str()).filter(|id| ids.contains(id)))
+                    .or_else(|| self.stats.favourite_type(&service.id, &ids));
+                let pre = preferred.and_then(|id| list.iter().position(|t| t.hourstype.id == id));
+                if list.len() == 1 || (!d.force && pre.is_some()) {
+                    let pick = list[pre.unwrap_or(0)].clone();
+                    self.draft.as_mut().unwrap().hourtype = Some(pick);
+                    continue;
+                }
+                let items = list
+                    .iter()
+                    .map(|t| PickItem {
+                        label: t.hourstype.label.clone(),
+                        detail: if t.billable.unwrap_or(false) { "billable".into() } else { "non-billable".into() },
+                        badge: Some(t.billable.unwrap_or(false)),
+                    })
+                    .collect();
+                let title = format!("Hour type for {} · {}", d.tag, service.name);
+                self.open_picker(Picker::new(title, "hour type".into(), items, PickData::Types(list), pre));
+                return;
+            }
+
+            // 4. post
+            let Some(emp) = self.employee.clone() else {
+                self.busy = Some("connecting to Simplicate".into());
+                return;
+            };
+            let ht = d.hourtype.clone().unwrap();
+            let body = hours_payload(
+                &emp.id,
+                &project.id,
+                &service.id,
+                &ht.hourstype.id,
+                &make_note(&d.tag, &d.summary),
+                d.date,
+                d.hours,
+            );
+            if self.inflight.contains("post") {
+                return;
+            }
+            self.busy = Some(format!("logging {} on {}", fmt_hm(d.hours), d.tag));
+            self.send(Job::Post { body, replace: d.replace.clone() });
+            return;
+        }
+    }
+
+    fn open_picker(&mut self, p: Picker) {
+        self.busy = None;
+        self.mode = Mode::Picker(p);
+    }
+
+    fn pick(&mut self, idx: usize) {
+        let Mode::Picker(p) = std::mem::replace(&mut self.mode, Mode::Normal) else { return };
+        let Some(d) = self.draft.as_mut() else { return };
+        match p.data {
+            PickData::Projects(v) => {
+                d.project = v.get(idx).cloned();
+                let tag = d.tag.clone();
+                // only a search with several hits makes a tag ambiguous: ask for one
+                let ambiguous = self.lookups.get(&tag).is_some_and(|lk| !lk.fallback && lk.candidates.len() > 1);
+                if let Some(project) = v.get(idx)
+                    && ambiguous
+                    && self.existing_tag_for(project).is_none()
+                    && !project.project_number.is_empty()
+                {
+                    self.ask_tag(project.clone(), &tag, true);
+                    return;
+                }
+            }
+            PickData::Services(v) => d.service = v.get(idx).cloned(),
+            PickData::Types(v) => d.hourtype = v.get(idx).cloned(),
+        }
+        self.advance();
+    }
+
+    // ------------------------------------------------------------ tags for projects
+
+    /// A tag that already points at `p`: configured number first, else remembered.
+    pub fn existing_tag_for(&self, p: &Project) -> Option<String> {
+        if !p.project_number.is_empty() {
+            let mut cfg: Vec<&String> =
+                self.cfg.project_numbers.iter().filter(|(_, n)| **n == p.project_number).map(|(t, _)| t).collect();
+            cfg.sort();
+            if let Some(t) = cfg.first() {
+                return Some((*t).clone());
+            }
+        }
+        self.cache
+            .tags_by_recency()
+            .into_iter()
+            .find(|t| self.memo(t).is_some_and(|m| m.project.id == p.id))
+            .cloned()
+    }
+
+    /// Normalise `raw` and check it can become the tag of `p`.
+    pub fn validate_tag(&self, raw: &str, p: &Project) -> Result<String, String> {
+        let tag = raw.trim().to_uppercase();
+        if tag.is_empty() {
+            return Err("type a short tag, e.g. the client's name".into());
+        }
+        if !tag.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+            return Err("use letters, digits, - and _ only".into());
+        }
+        if crate::resolve::looks_like_project_number(&tag) {
+            return Err("that looks like a project number".into());
+        }
+        if let Some(n) = self.cfg.project_numbers.get(&tag)
+            && *n != p.project_number
+        {
+            return Err(format!("{tag} is already used for project {n}"));
+        }
+        if let Some(a) = self.cfg.aliases.get(&tag) {
+            return Err(format!("{tag} is already an alias of {a}"));
+        }
+        if let Some(m) = self.cache.tags.get(&tag)
+            && m.project.id != p.id
+        {
+            return Err(format!("{tag} is already used for {}", m.project.name));
+        }
+        Ok(tag)
+    }
+
+    pub fn ask_tag(&mut self, project: Project, suggestion: &str, from_draft: bool) {
+        let mut input = LineInput::default();
+        if self.validate_tag(suggestion, &project).is_ok() {
+            input.set(&suggestion.to_lowercase());
+        }
+        self.busy = None;
+        self.mode = Mode::TagPrompt(TagPrompt { project, input, error: None, from_draft });
+    }
+
+    fn confirm_tag(&mut self) {
+        let Mode::TagPrompt(tp) = &self.mode else { return };
+        let (text, project) = (tp.input.text(), tp.project.clone());
+        let tag = match self.validate_tag(&text, &project) {
+            Ok(t) => t,
+            Err(e) => {
+                if let Mode::TagPrompt(tp) = &mut self.mode {
+                    tp.error = Some(e);
+                }
+                return;
+            }
+        };
+        let Mode::TagPrompt(tp) = std::mem::replace(&mut self.mode, Mode::Normal) else { return };
+        let number = tp.project.project_number.clone();
+        match self.cfg.add_project_number(&tag, &number) {
+            Ok(()) if self.cfg.path.is_some() => {
+                self.toast(Level::Success, format!("added {tag}={number} to ~/.timesheet"))
+            }
+            Ok(()) => self.toast(Level::Success, format!("{tag} → {number} (not saved: no config file)")),
+            Err(e) => self.toast(Level::Error, format!("could not update ~/.timesheet: {e:#}")),
+        }
+        self.send(Job::SetConfig(Box::new(self.cfg.clone())));
+        self.lookups.insert(tag.clone(), ProjectLookup { candidates: vec![tp.project.clone()], fallback: false });
+        if tp.from_draft {
+            if let Some(d) = self.draft.as_mut() {
+                d.tag = tag;
+            }
+            self.advance();
+        } else if let Some((start, end, tok)) = self.first_token() {
+            let bang = if tok.ends_with('!') { "!" } else { "" };
+            self.input.replace_range(start, end, &format!("{}{bang}", tag.to_lowercase()));
+            if self.input.peek().is_some_and(char::is_whitespace) {
+                self.input.right();
+            } else {
+                self.input.insert(' ');
+            }
+            self.prefetch();
+        }
+    }
+
+    /// Esc in the tag prompt: log without a new tag / keep editing.
+    fn skip_tag(&mut self) {
+        let Mode::TagPrompt(tp) = std::mem::replace(&mut self.mode, Mode::Normal) else { return };
+        if tp.from_draft {
+            self.advance();
+        }
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    pub fn set_date(&mut self, d: NaiveDate) {
+        let min = self.today - Duration::days(MAX_DAYS_BACK);
+        let clamped = d.clamp(min, self.today);
+        if clamped != d {
+            self.toast(
+                Level::Info,
+                if d > self.today { "can't log hours in the future" } else { "older than 60 days — use Simplicate" },
+            );
+        }
+        if clamped != self.date {
+            self.date = clamped;
+            self.selected = None;
+            self.load_week(false);
+        }
+    }
+
+    fn clamp_selection(&mut self) {
+        let n = self.day_entries().len();
+        if let Some(i) = self.selected {
+            self.selected = if n == 0 { None } else { Some(i.min(n - 1)) };
+        }
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let n = self.day_entries().len();
+        if n == 0 {
+            self.selected = None;
+            return;
+        }
+        self.selected = Some(match self.selected {
+            None if delta < 0 => n - 1,
+            None => 0,
+            Some(i) => (i as i32 + delta).clamp(0, n as i32 - 1) as usize,
+        });
+    }
+
+    fn start_edit(&mut self) {
+        let Some(h) = self.selected_entry().cloned() else {
+            self.toast(Level::Info, "select an entry with ↑/↓ first");
+            return;
+        };
+        if !h.editable() {
+            self.toast(Level::Info, "leave and locked entries can't be edited here");
+            return;
+        }
+        let tag = self.tag_for_entry(&h).unwrap_or_default();
+        let summary = h.tag_and_summary().map(|(_, s)| s).unwrap_or_else(|| h.note.clone());
+        self.input.set(&format!("{} {} {}", tag.to_lowercase(), fmt_hm(h.hours), summary).replace("  ", " "));
+        if tag.is_empty() {
+            self.input.home();
+        }
+        self.editing = Some(h);
+    }
+
+    fn ask_delete(&mut self) {
+        let Some(h) = self.selected_entry().cloned() else {
+            self.toast(Level::Info, "select an entry with ↑/↓ first");
+            return;
+        };
+        if !h.editable() {
+            self.toast(Level::Info, "leave and locked entries can't be deleted here");
+            return;
+        }
+        self.mode = Mode::ConfirmDelete(h);
+    }
+
+    fn refresh(&mut self) {
+        if self.employee.is_none() {
+            self.send(Job::Init { from: self.today - Duration::days(MAX_DAYS_BACK), to: self.today });
+        } else {
+            self.lookups.clear();
+            self.services.clear();
+            self.send(Job::OpenProjects { date: self.today });
+            self.weeks.retain(|k, _| *k == monday_of(self.date));
+            self.load_week(true);
+            self.toast(Level::Info, "refreshing…");
+        }
+    }
+
+    // ------------------------------------------------------------ keys
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        match &mut self.mode {
+            Mode::Help => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            Mode::TagPrompt(tp) => {
+                match key.code {
+                    KeyCode::Enter => self.confirm_tag(),
+                    KeyCode::Esc => self.skip_tag(),
+                    KeyCode::Backspace => tp.input.backspace(),
+                    KeyCode::Delete => tp.input.delete(),
+                    KeyCode::Left => tp.input.left(),
+                    KeyCode::Right => tp.input.right(),
+                    KeyCode::Home => tp.input.home(),
+                    KeyCode::End => tp.input.end(),
+                    KeyCode::Char('u') if ctrl => tp.input.clear(),
+                    KeyCode::Char(c) if !ctrl && !c.is_whitespace() => {
+                        tp.input.insert(c);
+                        tp.error = None;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Mode::ConfirmDelete(h) => {
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter) {
+                    let id = h.id.clone();
+                    self.busy = Some("deleting entry".into());
+                    self.send(Job::Delete { id });
+                }
+                self.mode = Mode::Normal;
+                return;
+            }
+            Mode::Picker(p) => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                        self.cancel_draft("cancelled");
+                    }
+                    KeyCode::Enter => {
+                        if let Some(i) = p.current() {
+                            self.pick(i);
+                        }
+                    }
+                    KeyCode::Up => p.selected = p.selected.saturating_sub(1),
+                    KeyCode::Char('p') if ctrl => p.selected = p.selected.saturating_sub(1),
+                    KeyCode::Down => p.selected = (p.selected + 1).min(p.visible.len().saturating_sub(1)),
+                    KeyCode::Char('n') if ctrl => p.selected = (p.selected + 1).min(p.visible.len().saturating_sub(1)),
+                    KeyCode::PageUp => p.selected = p.selected.saturating_sub(10),
+                    KeyCode::PageDown => p.selected = (p.selected + 10).min(p.visible.len().saturating_sub(1)),
+                    KeyCode::Char(c) if !ctrl && c.is_ascii_digit() && p.filter.is_empty() && p.items.len() <= 9 => {
+                        let n = c.to_digit(10).unwrap() as usize;
+                        if n >= 1 && n <= p.visible.len() {
+                            let i = p.visible[n - 1];
+                            self.pick(i);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        p.filter.backspace();
+                        p.refilter();
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        p.filter.clear();
+                        p.refilter();
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        p.filter.insert(c);
+                        p.refilter();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Mode::Normal => {}
+        }
+
+        // while an entry is being resolved/posted, the input is frozen
+        if self.draft.is_some() {
+            if self.inflight.contains("post") {
+                // nothing can be asked anymore: keep typing the next entry
+                self.typeahead.push(key);
+                return;
+            }
+            if key.code != KeyCode::Esc {
+                self.toast(Level::Info, "working on it… esc to cancel");
+                return;
+            }
+        }
+        // completion dropdown
+        let dd = self.dropdown();
+        if !dd.is_empty() {
+            let n = dd.len();
+            match key.code {
+                KeyCode::Tab => {
+                    let i = self.dd_sel.unwrap_or(0).min(n - 1);
+                    self.accept(dd[i].clone());
+                    return;
+                }
+                KeyCode::Enter if !alt && self.dd_sel.is_some() => {
+                    let i = self.dd_sel.unwrap().min(n - 1);
+                    self.accept(dd[i].clone());
+                    return;
+                }
+                KeyCode::Down if !alt => {
+                    self.dd_sel = Some(self.dd_sel.map_or(0, |i| (i + 1) % n));
+                    return;
+                }
+                KeyCode::Up | KeyCode::BackTab if !alt => {
+                    self.dd_sel = Some(self.dd_sel.map_or(n - 1, |i| (i + n - 1) % n));
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.dd_dismissed = self.first_token().map(|t| t.2);
+                    self.dd_sel = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let before = self.input.text();
+        self.on_key_normal(key, ctrl, alt);
+        if self.input.text() != before {
+            self.dd_sel = None;
+        }
+    }
+
+    fn on_key_normal(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+        match key.code {
+            KeyCode::Enter if alt => {
+                // force choosing: same as `tag!`
+                if let Some(p) = self.parsed()
+                    && !p.force
+                {
+                    let text = self.input.text();
+                    let trimmed = text.trim_start();
+                    let n = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+                    self.input.set(&format!("{}!{}", &trimmed[..n], &trimmed[n..]));
+                }
+                self.submit();
+            }
+            KeyCode::Enter => {
+                if self.input.is_empty() {
+                    if self.selected.is_some() {
+                        self.start_edit();
+                    }
+                } else {
+                    self.submit();
+                }
+            }
+            KeyCode::Esc => {
+                if self.draft.is_some() {
+                    self.cancel_draft("cancelled");
+                } else if self.editing.is_some() {
+                    self.editing = None;
+                    self.input.clear();
+                } else if !self.input.is_empty() {
+                    self.input.clear();
+                } else if self.selected.is_some() {
+                    self.selected = None;
+                } else {
+                    self.quit = true;
+                }
+            }
+            KeyCode::F(1) => self.mode = Mode::Help,
+            KeyCode::Char('?') if self.input.is_empty() => self.mode = Mode::Help,
+            KeyCode::PageUp => self.set_date(self.date - Duration::days(1)),
+            KeyCode::PageDown => self.set_date(self.date + Duration::days(1)),
+            KeyCode::Left if alt => self.set_date(self.date - Duration::days(1)),
+            KeyCode::Right if alt => self.set_date(self.date + Duration::days(1)),
+            KeyCode::Up if alt => self.set_date(self.date - Duration::days(7)),
+            KeyCode::Down if alt => self.set_date(self.date + Duration::days(7)),
+            KeyCode::Char('t') if ctrl => self.set_date(self.today),
+            KeyCode::Char('e') if ctrl => self.start_edit(),
+            KeyCode::Char('d') if ctrl => self.ask_delete(),
+            KeyCode::Char('r') if ctrl => self.refresh(),
+            KeyCode::Char('w') if ctrl => self.input.delete_word(),
+            KeyCode::Char('u') if ctrl => self.input.kill_line(),
+            KeyCode::Char('a') if ctrl => self.input.home(),
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::Left if ctrl => self.input.word_left(),
+            KeyCode::Right if ctrl => self.input.word_right(),
+            KeyCode::Left => self.input.left(),
+            KeyCode::Right => {
+                if let Some(g) = self.ghost() {
+                    for c in g.chars() {
+                        self.input.insert(c);
+                    }
+                } else {
+                    self.input.right();
+                }
+            }
+            KeyCode::Home => self.input.home(),
+            KeyCode::End => self.input.end(),
+            KeyCode::Backspace if alt => self.input.delete_word(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Char(c) if !ctrl => {
+                self.input.insert(c);
+                if c == ' ' || c == '/' {
+                    self.prefetch();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::FakeBackend;
+    use crate::worker;
+
+    fn cfg() -> Config {
+        let mut c = Config::default();
+        c.user = "Test User".into();
+        c.project_numbers.insert("TECH".into(), "103-265".into());
+        c.aliases.insert("RS".into(), "RENSA".into());
+        c
+    }
+
+    fn today() -> NaiveDate {
+        chrono::Local::now().date_naive()
+    }
+
+    struct Harness {
+        app: App,
+        backend: FakeBackend,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let mut backend = FakeBackend::demo();
+            backend.delay = None;
+            let mut h = Harness { app: App::new(cfg(), Cache::default(), today()), backend };
+            h.pump();
+            h
+        }
+        /// Run all queued jobs synchronously.
+        fn pump(&mut self) {
+            while !self.app.outbox.is_empty() {
+                let jobs: Vec<Job> = self.app.outbox.drain(..).collect();
+                for job in jobs {
+                    let ev = worker::run(&mut self.backend, &self.app.cfg, job.clone())
+                        .unwrap_or_else(|e| Event::Failed { job, error: e.to_string() });
+                    self.app.on_event(ev);
+                }
+            }
+        }
+        fn typ(&mut self, s: &str) {
+            for c in s.chars() {
+                self.app.on_key(KeyEvent::from(KeyCode::Char(c)));
+                self.pump();
+            }
+        }
+        fn key(&mut self, code: KeyCode) {
+            self.app.on_key(KeyEvent::from(code));
+            self.pump();
+        }
+    }
+
+    #[test]
+    fn parses_lines() {
+        let c = cfg();
+        let p = parse_line("tech 1.30 code review  x", &c).unwrap();
+        assert_eq!(p.tag, "TECH");
+        assert_eq!(p.hours, Some(Ok(1.5)));
+        assert_eq!(p.summary, "code review  x");
+        assert!(!p.force);
+        let p = parse_line("acme! 2", &c).unwrap();
+        assert!(p.force);
+        assert_eq!(p.tag, "ACME");
+        assert!(parse_line("   ", &c).is_none());
+        assert!(!parse_line("tech", &c).unwrap().tag_done);
+    }
+
+    #[test]
+    fn known_tag_posts_without_questions() {
+        let mut h = Harness::new();
+        assert!(h.app.employee.is_some());
+        // RENSA was seeded from history notes
+        h.typ("rensa 1.30 api design");
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal), "no picker expected");
+        assert_eq!(h.backend.posted.len(), 1);
+        let body = &h.backend.posted[0];
+        assert_eq!(body["project_id"], "project:rensa");
+        assert_eq!(body["projectservice_id"], "service:rensa-dev");
+        assert_eq!(body["type_id"], "hourstype:be");
+        assert_eq!(body["hours"], 1.5);
+        assert_eq!(body["note"], "[RENSA] api design");
+        assert!(h.app.input.is_empty());
+        assert_eq!(h.app.cache.tags["RENSA"].summary, "api design");
+    }
+
+    #[test]
+    fn configured_tag_single_service_single_type_is_automatic() {
+        let mut h = Harness::new();
+        h.app.cache.tags.remove("TECH");
+        h.typ("tech 45m");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted.len(), 1);
+        assert_eq!(h.backend.posted[0]["project_id"], "project:tech");
+        // favourite type (Backend developer) chosen out of two
+        assert_eq!(h.backend.posted[0]["type_id"], "hourstype:be");
+        assert_eq!(h.backend.posted[0]["note"], "[TECH]");
+    }
+
+    #[test]
+    fn ambiguous_project_asks_once_then_remembers() {
+        let mut h = Harness::new();
+        h.app.cache.tags.remove("ACME");
+        h.app.cache.project_service.clear();
+        h.typ("acme 1 build stuff");
+        h.key(KeyCode::Enter);
+        let Mode::Picker(p) = &h.app.mode else { panic!("expected project picker") };
+        assert_eq!(p.items.len(), 2);
+        // filter to the webshop and pick it
+        h.typ("webshop");
+        h.key(KeyCode::Enter);
+        // the webshop has no tag yet: asked, prefilled with the typed tag
+        let Mode::TagPrompt(tp) = &h.app.mode else { panic!("expected tag prompt") };
+        assert_eq!(tp.input.text(), "acme");
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.app.cfg.project_numbers["ACME"], "400-001");
+        assert_eq!(h.backend.posted.len(), 1);
+        assert_eq!(h.backend.posted[0]["project_id"], "project:acme1");
+
+        // second time: no questions
+        h.typ("acme 2");
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.backend.posted.len(), 2);
+        assert_eq!(h.backend.posted[1]["project_id"], "project:acme1");
+        assert_eq!(h.backend.posted[1]["note"], "[ACME] build stuff");
+    }
+
+    #[test]
+    fn tag_prompt_rejects_duplicates_and_can_be_skipped() {
+        let mut h = Harness::new();
+        h.app.cache.tags.remove("ACME");
+        h.typ("acme 1 misc");
+        h.key(KeyCode::Enter);
+        let Mode::Picker(_) = &h.app.mode else { panic!("expected project picker") };
+        h.typ("webshop");
+        h.key(KeyCode::Enter);
+        let Mode::TagPrompt(tp) = &h.app.mode else { panic!("expected tag prompt") };
+        assert_eq!(tp.input.text(), "acme");
+        // TECH is configured for another project, RENSA remembered for another one
+        for taken in ["tech", "rensa"] {
+            if let Mode::TagPrompt(tp) = &mut h.app.mode {
+                tp.input.set(taken);
+            }
+            h.key(KeyCode::Enter);
+            let Mode::TagPrompt(tp) = &h.app.mode else { panic!("must stay open") };
+            assert!(tp.error.as_deref().unwrap().contains("already"), "{:?}", tp.error);
+        }
+        // esc: log without saving a tag
+        h.key(KeyCode::Esc);
+        assert_eq!(h.backend.posted.len(), 1);
+        assert_eq!(h.backend.posted[0]["project_id"], "project:acme1");
+        assert_eq!(h.backend.posted[0]["note"], "[ACME] misc");
+        assert!(!h.app.cfg.project_numbers.contains_key("ACME"));
+    }
+
+    #[test]
+    fn no_match_picker_does_not_ask_for_a_tag() {
+        let mut h = Harness::new();
+        h.typ("zzz 1 misc");
+        h.key(KeyCode::Enter);
+        let Mode::Picker(_) = &h.app.mode else { panic!("expected fallback picker") };
+        h.typ("webshop");
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.backend.posted[0]["note"], "[ZZZ] misc");
+        assert!(h.app.cfg.project_numbers.is_empty() || !h.app.cfg.project_numbers.contains_key("ZZZ"));
+        assert_eq!(h.app.cache.tags["ZZZ"].project.id, "project:acme1");
+    }
+
+    #[test]
+    fn picking_a_tagged_project_does_not_ask() {
+        let mut h = Harness::new();
+        h.typ("zzz 1");
+        h.key(KeyCode::Enter);
+        h.typ("tech meeting"); // configured as TECH
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.backend.posted[0]["project_id"], "project:tech");
+    }
+
+    #[test]
+    fn force_reselects_service() {
+        let mut h = Harness::new();
+        h.typ("rensa! 1");
+        h.key(KeyCode::Enter);
+        let Mode::Picker(p) = &h.app.mode else { panic!("expected picker") };
+        assert_eq!(p.subtitle, "service");
+        h.key(KeyCode::Down);
+        h.key(KeyCode::Enter);
+        // Hosting & support only has one hour type -> posts
+        assert_eq!(h.backend.posted.len(), 1);
+        assert_eq!(h.backend.posted[0]["projectservice_id"], "service:rensa-ops");
+    }
+
+    #[test]
+    fn unknown_tag_falls_back_to_all_projects_and_escape_cancels() {
+        let mut h = Harness::new();
+        h.typ("zzz 1");
+        h.key(KeyCode::Enter);
+        let Mode::Picker(p) = &h.app.mode else { panic!("expected picker") };
+        assert_eq!(p.items.len(), 5);
+        h.key(KeyCode::Esc);
+        assert!(h.app.draft.is_none());
+        assert_eq!(h.app.input.text(), "zzz 1");
+        assert!(h.backend.posted.is_empty());
+    }
+
+    #[test]
+    fn config_number_beats_remembered_project() {
+        let mut h = Harness::new();
+        // remembered: TECH -> Acme webshop (e.g. config was changed since)
+        let acme = h.backend.projects.iter().find(|p| p.id == "project:acme1").unwrap().clone();
+        h.app.cache.tags.insert("TECH".into(), TagMemo { project: acme, summary: "old".into(), ..Default::default() });
+        assert!(h.app.memo("TECH").is_none());
+        h.typ("tech 1");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[0]["project_id"], "project:tech");
+        // remembered again, now with the configured number -> valid without lookup
+        assert_eq!(h.app.cache.tags["TECH"].project.project_number, "103-265");
+        h.app.lookups.clear();
+        assert!(h.app.memo("TECH").is_some());
+    }
+
+    #[test]
+    fn typeahead_during_post_is_replayed() {
+        let mut h = Harness::new();
+        h.typ("rensa 1"); // the space prefetches the services
+        h.app.submit();
+        assert!(h.app.inflight.contains("post"), "known tag goes straight to post");
+        for c in "tech".chars() {
+            h.app.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        h.app.on_key(KeyEvent::from(KeyCode::Esc)); // buffered, must not cancel the post (closes the dropdown on replay)
+        h.app.on_key(KeyEvent::from(KeyCode::Char('x')));
+        h.pump();
+        assert_eq!(h.backend.posted.len(), 1);
+        assert_eq!(h.app.input.text(), "techx");
+    }
+
+    #[test]
+    fn typing_while_resolving_is_ignored() {
+        let mut h = Harness::new();
+        h.app.input.set("zzz 1");
+        h.app.submit(); // lookup queued, not yet answered
+        assert!(h.app.busy.is_some());
+        h.app.on_key(KeyEvent::from(KeyCode::Char('x')));
+        assert_eq!(h.app.input.text(), "zzz 1");
+        h.pump();
+        assert!(matches!(h.app.mode, Mode::Picker(_)));
+    }
+
+    #[test]
+    fn bad_hours_do_not_post() {
+        let mut h = Harness::new();
+        h.typ("rensa 1.75");
+        h.key(KeyCode::Enter);
+        assert!(h.backend.posted.is_empty());
+        assert_eq!(h.app.toast.as_ref().unwrap().level, Level::Error);
+    }
+
+    #[test]
+    fn date_navigation_is_clamped() {
+        let mut h = Harness::new();
+        h.key(KeyCode::PageDown);
+        assert_eq!(h.app.date, today());
+        h.key(KeyCode::PageUp);
+        assert_eq!(h.app.date, today() - Duration::days(1));
+        for _ in 0..100 {
+            h.key(KeyCode::PageUp);
+        }
+        assert_eq!(h.app.date, today() - Duration::days(MAX_DAYS_BACK));
+    }
+
+    #[test]
+    fn logs_on_selected_date() {
+        let mut h = Harness::new();
+        h.key(KeyCode::PageUp);
+        h.key(KeyCode::PageUp);
+        h.typ("tech 1");
+        h.key(KeyCode::Enter);
+        let d = (today() - Duration::days(2)).format("%Y-%m-%d").to_string();
+        assert_eq!(h.backend.posted[0]["start_date"], d.as_str());
+    }
+
+    #[test]
+    fn edit_replaces_entry() {
+        let mut h = Harness::new();
+        h.key(KeyCode::Down); // select today's first entry ([RENSA] api work 2h)
+        let old = h.app.selected_entry().unwrap().id.clone();
+        h.app.on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(h.app.input.text(), "rensa 2:00 api work");
+        h.key(KeyCode::Backspace);
+        h.key(KeyCode::Backspace);
+        h.key(KeyCode::Backspace);
+        h.key(KeyCode::Backspace);
+        h.typ("docs");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted.len(), 1);
+        assert_eq!(h.backend.posted[0]["note"], "[RENSA] api docs");
+        assert_eq!(h.backend.deleted, vec![old]);
+        assert!(h.app.editing.is_none());
+    }
+
+    #[test]
+    fn delete_requires_confirmation_and_skips_leave() {
+        let mut h = Harness::new();
+        h.key(KeyCode::Down);
+        h.app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(matches!(h.app.mode, Mode::ConfirmDelete(_)));
+        h.key(KeyCode::Char('n'));
+        assert!(h.backend.deleted.is_empty());
+        h.app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        h.key(KeyCode::Char('y'));
+        assert_eq!(h.backend.deleted.len(), 1);
+
+        // leave rows are protected
+        let mut leave = h.backend.hours[0].clone();
+        leave.id = "hours:leave".into();
+        leave.leave_id = Some("leave:1".into());
+        leave.start_date = format!("{} 08:30:00", today().format("%Y-%m-%d"));
+        h.app.weeks.get_mut(&monday_of(today())).unwrap().insert(0, leave);
+        h.app.selected = Some(0);
+        h.app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(matches!(h.app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn post_failure_forgets_tag() {
+        struct Failing(FakeBackend);
+        impl crate::api::Backend for Failing {
+            fn employee(&mut self, n: &str) -> anyhow::Result<Employee> { self.0.employee(n) }
+            fn projects(&mut self, q: &crate::api::Query) -> anyhow::Result<Vec<Project>> { self.0.projects(q) }
+            fn services(&mut self, q: &crate::api::Query) -> anyhow::Result<Vec<Service>> { self.0.services(q) }
+            fn hours(&mut self, e: &str, f: NaiveDate, t: NaiveDate) -> anyhow::Result<Vec<Hour>> { self.0.hours(e, f, t) }
+            fn post_hours(&mut self, _: &serde_json::Value) -> anyhow::Result<serde_json::Value> { anyhow::bail!("HTTP 400") }
+            fn delete_hours(&mut self, id: &str) -> anyhow::Result<()> { self.0.delete_hours(id) }
+        }
+        let mut b = FakeBackend::demo();
+        b.delay = None;
+        let mut fb = Failing(b);
+        let mut app = App::new(cfg(), Cache::default(), today());
+        let mut pump = |app: &mut App| {
+            while !app.outbox.is_empty() {
+                for job in app.outbox.drain(..).collect::<Vec<_>>() {
+                    let ev = worker::run(&mut fb, &app.cfg, job.clone()).unwrap_or_else(|e| Event::Failed { job, error: e.to_string() });
+                    app.on_event(ev);
+                }
+            }
+        };
+        pump(&mut app);
+        app.input.set("rensa 1");
+        app.submit();
+        pump(&mut app);
+        assert!(!app.cache.tags.contains_key("RENSA"));
+        assert_eq!(app.input.text(), "rensa 1");
+        assert_eq!(app.toast.as_ref().unwrap().level, Level::Error);
+    }
+
+    #[test]
+    fn parses_service_query() {
+        let p = parse_line("rensa/host 1 x", &cfg()).unwrap();
+        assert_eq!((p.tag.as_str(), p.service.as_deref(), p.force), ("RENSA", Some("host"), false));
+        assert!(parse_line("rensa/", &cfg()).unwrap().tag_done);
+        let p = parse_line("rensa!/host 1", &cfg()).unwrap();
+        assert!(p.force && p.service.as_deref() == Some("host"));
+    }
+
+    #[test]
+    fn dropdown_project_binds_typed_tag_without_asking() {
+        let mut h = Harness::new();
+        assert_eq!(h.app.open_projects.len(), 5);
+        h.typ("web");
+        let dd = h.app.dropdown();
+        let i = dd.iter().position(|c| c.label.contains("Webshop")).expect("webshop offered");
+        assert_eq!(dd[i].kind, crate::complete::Kind::Project);
+        for _ in 0..=i {
+            h.key(KeyCode::Down);
+        }
+        h.key(KeyCode::Enter); // accepts the highlighted item, does not submit
+        assert!(matches!(h.app.mode, Mode::Normal), "no tag prompt");
+        assert_eq!(h.app.input.text(), "web ");
+        h.typ("1 shop");
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.backend.posted[0]["project_id"], "project:acme1");
+        assert_eq!(h.backend.posted[0]["note"], "[WEB] shop");
+        assert!(!h.app.cfg.project_numbers.contains_key("WEB"), "config untouched");
+
+        // now offered as remembered tag
+        h.typ("webs");
+        let dd = h.app.dropdown();
+        assert!(dd.iter().any(|c| c.kind == crate::complete::Kind::Tag && c.label == "WEB"));
+        assert!(!dd.iter().any(|c| c.kind == crate::complete::Kind::Project && c.label.contains("Webshop")));
+    }
+
+    #[test]
+    fn dropdown_reuses_existing_tag_for_project() {
+        let mut h = Harness::new();
+        h.typ("operate");
+        let dd = h.app.dropdown();
+        // ACME is remembered for "Acme - Operate & Optimise"
+        assert_eq!(dd[0].kind, crate::complete::Kind::Tag);
+        assert_eq!(dd[0].label, "ACME");
+        h.key(KeyCode::Tab);
+        assert_eq!(h.app.input.text(), "acme ");
+    }
+
+    #[test]
+    fn service_completion_and_query() {
+        let mut h = Harness::new();
+        h.typ("rensa/ho");
+        let dd = h.app.dropdown();
+        assert_eq!(dd.len(), 1);
+        assert_eq!(dd[0].label, "Hosting & support");
+        h.key(KeyCode::Tab);
+        assert_eq!(h.app.input.text(), "rensa/hosting-support ");
+        h.typ("1");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[0]["projectservice_id"], "service:rensa-ops");
+        // remembered for the plain tag afterwards
+        h.typ("rensa 1");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[1]["projectservice_id"], "service:rensa-ops");
+        // typed query without the dropdown
+        h.typ("rensa/dev 1");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[2]["projectservice_id"], "service:rensa-dev");
+        // no match: nothing posted
+        h.typ("rensa/xyz 1");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted.len(), 3);
+        assert_eq!(h.app.toast.as_ref().unwrap().level, Level::Error);
+    }
+
+    #[test]
+    fn esc_closes_dropdown_first() {
+        let mut h = Harness::new();
+        h.typ("re");
+        assert!(!h.app.dropdown().is_empty());
+        h.key(KeyCode::Esc);
+        assert!(h.app.dropdown().is_empty());
+        assert_eq!(h.app.input.text(), "re");
+        h.typ("n");
+        assert!(!h.app.dropdown().is_empty(), "reopens when the token changes");
+        h.key(KeyCode::Esc);
+        h.key(KeyCode::Esc);
+        assert!(h.app.input.is_empty());
+    }
+
+    #[test]
+    fn tab_completes_recent_tags() {
+        let mut h = Harness::new();
+        h.typ("re");
+        assert_eq!(h.app.ghost().as_deref(), Some("nsa"));
+        h.key(KeyCode::Tab);
+        assert_eq!(h.app.input.text(), "rensa ");
+    }
+}
