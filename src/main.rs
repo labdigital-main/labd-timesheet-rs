@@ -5,6 +5,7 @@ mod complete;
 mod config;
 mod hours;
 mod input;
+mod oauth;
 mod resolve;
 mod setup;
 mod ui;
@@ -28,7 +29,9 @@ OPTIONS:
     --ls [TAG]  list matching projects (and their services) for TAG, or all open projects
     -h, --help  show this help
 
-Configuration is read from ~/.timesheet (shared with the python tool).
+Configuration is read from ~/.timesheet (shared with the python tool). With
+`auth=oauth` you log in through the browser; the login is kept in
+~/.config/timesheet-rs/oauth.json.
 Choices are remembered in ~/.cache/timesheet-rs/cache.json.";
 
 fn main() -> Result<()> {
@@ -80,6 +83,15 @@ fn main() -> Result<()> {
     } else {
         let cfg = config::Config::load()?;
         let backend = api::HttpBackend::new(cfg.clone(), dry_run)?;
+        if cfg.oauth {
+            // log in (or refresh) before the TUI takes over the terminal
+            let in_tui = terminal.is_some();
+            backend.authenticate(&|url| {
+                if !in_tui {
+                    eprintln!("Log in to Simplicate in your browser. If it didn't open, visit:\n  {url}\n");
+                }
+            })?;
+        }
         (cfg, Box::new(backend), cache::Cache::load(Some(cache::Cache::default_path())))
     };
 

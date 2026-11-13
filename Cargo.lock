@@ -1366,16 +1366,19 @@ name = "timesheet"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64",
  "chrono",
  "crossterm",
  "dirs",
  "fuzzy-matcher",
  "ratatui",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
  "unicode-width 0.2.0",
+ "url",
 ]
 
 [[package]]

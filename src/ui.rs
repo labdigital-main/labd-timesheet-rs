@@ -647,8 +647,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn app() -> (App, FakeBackend) {
-        let mut cfg = Config::default();
-        cfg.user = "Jane Doe".into();
+        let cfg = Config { user: "Jane Doe".into(), ..Default::default() };
         let mut b = FakeBackend::demo();
         b.delay = None;
         let mut app = App::new(cfg, Cache::default(), chrono::Local::now().date_naive());

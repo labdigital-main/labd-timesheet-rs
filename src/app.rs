@@ -1155,8 +1155,7 @@ mod tests {
     use crate::worker;
 
     fn cfg() -> Config {
-        let mut c = Config::default();
-        c.user = "Test User".into();
+        let mut c = Config { user: "Test User".into(), ..Default::default() };
         c.project_numbers.insert("TECH".into(), "103-265".into());
         c.aliases.insert("RS".into(), "RENSA".into());
         c
@@ -1318,7 +1317,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("timesheet-app-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("timesheet");
-        std::fs::write(&path, crate::config::initial_config("J", crate::config::DEFAULT_URL, "k", "s")).unwrap();
+        std::fs::write(&path, crate::config::initial_config("J", crate::config::DEFAULT_URL, crate::config::Auth::Key { key: "k", secret: "s" })).unwrap();
         let mut h = Harness::new();
         h.app.cfg.path = Some(path.clone());
         // wrong pick first
