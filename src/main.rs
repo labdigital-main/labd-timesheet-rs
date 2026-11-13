@@ -21,7 +21,9 @@ USAGE:
     timesheet --ls [TAG]
 
 OPTIONS:
-    --dry-run   talk to Simplicate but don't actually post or delete hours
+    -n, --dry-run, --dry
+                read from Simplicate but never post or delete hours,
+                and don't write ~/.timesheet or the cache
     --demo      run against built-in fake data (no network, no config needed)
     --ls [TAG]  list matching projects (and their services) for TAG, or all open projects
     -h, --help  show this help
@@ -32,6 +34,15 @@ Choices are remembered in ~/.cache/timesheet-rs/cache.json.";
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
+    // refuse anything unknown: a mistyped --dry-run must never run for real
+    const FLAGS: [&str; 9] = ["-h", "--help", "-V", "--version", "--demo", "--dry-run", "--dry", "-n", "--ls"];
+    let ls_arg = args.iter().position(|a| a == "--ls").map(|i| i + 1);
+    for (i, a) in args.iter().enumerate() {
+        if !FLAGS.contains(&a.as_str()) && Some(i) != ls_arg {
+            eprintln!("timesheet: unknown argument `{a}` (see --help)");
+            std::process::exit(2);
+        }
+    }
     if has("-h") || has("--help") {
         println!("{HELP}");
         return Ok(());
@@ -41,7 +52,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let demo = has("--demo");
-    let dry_run = has("--dry-run");
+    let dry_run = has("--dry-run") || has("--dry") || has("-n");
     let today = chrono::Local::now().date_naive();
 
     // first run: create ~/.timesheet

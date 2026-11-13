@@ -40,13 +40,14 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Add `TAG=number` to `[simplicate.project_numbers]`, in memory and on disk.
-    pub fn add_project_number(&mut self, tag: &str, number: &str) -> Result<()> {
-        self.project_numbers.insert(tag.to_uppercase(), number.to_string());
+    /// Set `TAG=number` in `[simplicate.project_numbers]`, in memory and on disk.
+    pub fn set_project_number(&mut self, tag: &str, number: &str) -> Result<()> {
+        let tag = tag.to_uppercase();
         if let Some(path) = &self.path {
             let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-            write_preserving(path, &insert_key(&text, NUMBERS_SECTION, &tag.to_uppercase(), number))?;
+            write_preserving(path, &set_key(&text, NUMBERS_SECTION, &tag, number))?;
         }
+        self.project_numbers.insert(tag, number.to_string());
         Ok(())
     }
 
@@ -118,9 +119,11 @@ impl Config {
     }
 }
 
-/// Insert `key=value` at the end of `[section]` (created at the end of the
-/// file when missing), leaving everything else untouched.
-pub fn insert_key(text: &str, section: &str, key: &str, value: &str) -> String {
+/// Set `key=value` in `[section]`: replaces an existing entry for `key`
+/// (case-insensitive; duplicates are dropped), else appends it after the last
+/// entry of the section (created at the end of the file when missing).
+/// Everything else is left untouched.
+pub fn set_key(text: &str, section: &str, key: &str, value: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let header = |l: &str| {
         let t = l.trim();
@@ -136,6 +139,20 @@ pub fn insert_key(text: &str, section: &str, key: &str, value: &str) -> String {
     };
     // after the last key line of the section (before trailing blanks/comments)
     let end = lines[start + 1..].iter().position(|l| header(l).is_some()).map_or(lines.len(), |i| start + 1 + i);
+    let is_key = |l: &str| l.find(['=', ':']).is_some_and(|p| l[..p].trim().eq_ignore_ascii_case(key));
+    if let Some(first) = (start + 1..end).find(|&i| is_key(lines[i])) {
+        let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+        for (i, l) in lines.iter().enumerate() {
+            if i == first {
+                out.push(&entry);
+            } else if !(i > first && i < end && is_key(l)) {
+                out.push(l);
+            }
+        }
+        let mut s = out.join("\n");
+        s.push('\n');
+        return s;
+    }
     let last_key = (start + 1..end)
         .rev()
         .find(|&i| {
@@ -181,13 +198,17 @@ mod tests {
     #[test]
     fn inserts_into_existing_section() {
         let text = "[simplicate]\nuser=x\n\n[simplicate.project_numbers]\n# c\nA=1\nB=2\n\n[simplicate.tickets]\n";
-        let out = insert_key(text, NUMBERS_SECTION, "NEW", "103-001");
+        let out = set_key(text, NUMBERS_SECTION, "NEW", "103-001");
         assert_eq!(out, "[simplicate]\nuser=x\n\n[simplicate.project_numbers]\n# c\nA=1\nB=2\nNEW=103-001\n\n[simplicate.tickets]\n");
         // empty section, last in file
-        let out = insert_key("[simplicate.project_numbers]\n", NUMBERS_SECTION, "X", "1");
+        let out = set_key("[simplicate.project_numbers]\n", NUMBERS_SECTION, "X", "1");
         assert_eq!(out, "[simplicate.project_numbers]\nX=1\n");
+        // existing key (any case) is replaced, duplicates dropped, other sections untouched
+        let text = "[simplicate.project_numbers]\nA=1\nnew = 2\nB=3\nNEW=4\n[simplicate.project_aliases]\nNEW=X\n";
+        let out = set_key(text, NUMBERS_SECTION, "NEW", "9");
+        assert_eq!(out, "[simplicate.project_numbers]\nA=1\nNEW=9\nB=3\n[simplicate.project_aliases]\nNEW=X\n");
         // missing section
-        let out = insert_key("[simplicate]\nuser=x\n", NUMBERS_SECTION, "X", "1");
+        let out = set_key("[simplicate]\nuser=x\n", NUMBERS_SECTION, "X", "1");
         assert_eq!(out, "[simplicate]\nuser=x\n\n[simplicate.project_numbers]\nX=1\n");
     }
 
@@ -197,7 +218,7 @@ mod tests {
         let cfg = Config::parse(&text).unwrap();
         assert_eq!(cfg.url, DEFAULT_URL);
         assert!(cfg.project_numbers.is_empty());
-        let text = insert_key(&text, NUMBERS_SECTION, "TECH", "103-265");
+        let text = set_key(&text, NUMBERS_SECTION, "TECH", "103-265");
         assert_eq!(Config::parse(&text).unwrap().project_numbers["TECH"], "103-265");
     }
 
@@ -209,9 +230,14 @@ mod tests {
         std::fs::write(&path, initial_config("J", DEFAULT_URL, "k", "s")).unwrap();
         let mut cfg = Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         cfg.path = Some(path.clone());
-        cfg.add_project_number("web", "400-001").unwrap();
+        cfg.set_project_number("web", "400-001").unwrap();
         let back = Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back.project_numbers["WEB"], "400-001");
+        // setting it again replaces the line instead of adding a second one
+        cfg.set_project_number("WEB", "400-002").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("WEB=").count(), 1, "{text}");
+        assert_eq!(Config::parse(&text).unwrap().project_numbers["WEB"], "400-002");
         assert_eq!(back.key, "k");
         std::fs::remove_dir_all(dir).unwrap();
     }

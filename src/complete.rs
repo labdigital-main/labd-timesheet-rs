@@ -259,12 +259,13 @@ impl App {
     }
 
     /// Replace the first token with the completion; a new project is bound to
-    /// the inserted tag (remembered once an entry is logged).
+    /// the inserted tag (saved to the config once an entry is logged).
     pub fn accept(&mut self, c: Completion) {
         let Some((start, end, _)) = self.first_token() else { return };
         self.dd_sel = None;
         if let Some(p) = c.bind {
             let tag = c.insert.trim_end_matches('!').to_uppercase();
+            self.bound_tags.insert(tag.clone());
             self.lookups.insert(tag, ProjectLookup { candidates: vec![p], fallback: false });
         }
         self.input.replace_range(start, end, &c.insert);

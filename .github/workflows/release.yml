@@ -1,0 +1,173 @@
+# On every push to main:
+#  1. changesets/action opens (or updates) a "Version Packages" PR while there
+#     are pending changesets in .changeset/.
+#  2. Once that PR is merged (no pending changesets) and tag v<version> does not
+#     exist yet, static release binaries are built and a GitHub release
+#     v<version> is created with them. Re-runs are harmless: an existing tag
+#     means nothing to do.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  changesets:
+    name: Version PR
+    runs-on: ubuntu-latest
+    outputs:
+      pending: ${{ steps.changesets.outputs.hasChangesets }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Create or update the Version Packages PR
+        id: changesets
+        uses: changesets/action@v1
+        with:
+          # bumps package.json, Cargo.toml, Cargo.lock and CHANGELOG.md
+          version: npm run version
+          commit: "chore: release"
+          title: "chore: release"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  check:
+    name: Release needed?
+    needs: changesets
+    if: needs.changesets.outputs.pending == 'false'
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.check.outputs.release }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "v$version already released"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "releasing v$version"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # fully static (musl): runs on every Ubuntu release, any glibc
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            zig: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            zig: true
+          # macOS binaries only link the system libraries every macOS has
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            macos_min: "11.0"
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            macos_min: "10.13"
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - if: matrix.zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+      - if: matrix.zig
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Build
+        shell: bash
+        run: |
+          if [ "${{ matrix.zig }}" = "true" ]; then
+            cargo zigbuild --locked --release --target ${{ matrix.target }}
+          else
+            cargo build --locked --release --target ${{ matrix.target }}
+          fi
+      - name: Check binary
+        shell: bash
+        run: |
+          bin=target/${{ matrix.target }}/release/timesheet
+          file "$bin"
+          case "${{ matrix.target }}" in
+            *linux-musl) file "$bin" | grep -Eq 'static(ally|-pie) linked' ;;
+            *apple-darwin) otool -L "$bin" ;;
+          esac
+          # run it where the runner's architecture allows
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-musl|aarch64-apple-darwin) "$bin" --version | grep -q "$VERSION" ;;
+          esac
+      - name: Package
+        shell: bash
+        run: |
+          name=timesheet-v$VERSION-${{ matrix.target }}
+          mkdir -p "dist/$name"
+          cp target/${{ matrix.target }}/release/timesheet README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish v${{ needs.check.outputs.version }}
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub release
+        run: |
+          # release notes: this version's section of CHANGELOG.md
+          notes=$(awk -v v="## $VERSION" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md 2>/dev/null || true)
+          if [ -n "$(echo "$notes" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$notes" > notes.md
+            set -- --notes-file notes.md
+          else
+            set -- --generate-notes
+          fi
+          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "v$VERSION" "$@"
