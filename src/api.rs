@@ -194,30 +194,97 @@ pub trait Backend: Send {
     fn delete_hours(&mut self, id: &str) -> Result<()>;
 }
 
+/// HTTP client for Simplicate (Simplicate answers 403 without a User-Agent).
+pub fn http_client() -> Result<reqwest::blocking::Client> {
+    // TLS crypto: ring (already installed on a second call, which is fine)
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Ok(reqwest::blocking::Client::builder()
+        .user_agent(concat!("timesheet-rs/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
+        .build()?)
+}
+
 pub struct HttpBackend {
     cfg: Config,
     http: reqwest::blocking::Client,
     dry_run: bool,
+    /// browser-login session (`auth=oauth`), else key/secret headers
+    session: Option<std::cell::RefCell<crate::oauth::Session>>,
+    session_path: std::path::PathBuf,
 }
 
 const PAGE: usize = 100;
 
 impl HttpBackend {
     pub fn new(cfg: Config, dry_run: bool) -> Result<Self> {
-        // TLS crypto: ring (already installed on a second call, which is fine)
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let http = reqwest::blocking::Client::builder()
-            .user_agent(concat!("timesheet-rs/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
-            .build()?;
-        Ok(Self { cfg, http, dry_run })
+        let http = http_client()?;
+        let session_path = crate::oauth::Session::path();
+        let session = if cfg.oauth {
+            let origin = crate::oauth::origin(&cfg.url)?;
+            let s = crate::oauth::Session::load(&session_path, &origin)
+                .unwrap_or(crate::oauth::Session { origin, ..Default::default() });
+            Some(std::cell::RefCell::new(s))
+        } else {
+            None
+        };
+        Ok(Self { cfg, http, dry_run, session, session_path })
     }
 
-    fn req(&self, method: reqwest::Method, path: &str) -> reqwest::blocking::RequestBuilder {
-        self.http
-            .request(method, format!("{}{}", self.cfg.url, path))
-            .header("Authentication-Key", &self.cfg.key)
-            .header("Authentication-Secret", &self.cfg.secret)
+    /// With `auth=oauth`: make sure there's a usable access token, logging in
+    /// through the browser when needed (blocks until done). Call this before
+    /// the TUI starts; `notice` gets the login URL to show in case the browser
+    /// doesn't open.
+    pub fn authenticate(&self, notice: &dyn Fn(&str)) -> Result<()> {
+        let Some(cell) = &self.session else { return Ok(()) };
+        let mut s = cell.borrow_mut();
+        if s.ensure_fresh(&self.http, &self.session_path)? == crate::oauth::Fresh::Ready {
+            return Ok(());
+        }
+        let origin = s.origin.clone();
+        let pending = crate::oauth::start_login(&self.http, &origin, Some(&s))?;
+        notice(&pending.url);
+        *s = pending.wait()?;
+        s.save(&self.session_path)
+    }
+
+    /// Usable token without user interaction (refresh only). A browser login
+    /// never starts from here: it would block the worker without the user
+    /// knowing why.
+    fn token(&self) -> Result<String> {
+        let Some(cell) = &self.session else { return Ok(String::new()) };
+        let mut s = cell.borrow_mut();
+        match s.ensure_fresh(&self.http, &self.session_path)? {
+            crate::oauth::Fresh::Ready => Ok(s.access_token.clone()),
+            crate::oauth::Fresh::NeedsLogin => Err(anyhow!("your Simplicate login has expired — restart timesheet to log in again")),
+        }
+    }
+
+    /// Send a request with credentials; with OAuth, a rejected token is
+    /// refreshed (or logged in again) and the request retried once.
+    fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        build: &dyn Fn(reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder,
+    ) -> Result<Value> {
+        let url = format!("{}{}", self.cfg.url, path);
+        for attempt in 0.. {
+            let rb = build(self.http.request(method.clone(), &url));
+            let rb = match &self.session {
+                None => rb.header("Authentication-Key", &self.cfg.key).header("Authentication-Secret", &self.cfg.secret),
+                Some(_) => rb.bearer_auth(self.token()?),
+            };
+            let resp = rb.send()?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                && attempt == 0
+                && let Some(cell) = &self.session
+            {
+                cell.borrow_mut().expires_at = 0;
+                continue;
+            }
+            return Self::check(resp);
+        }
+        unreachable!()
     }
 
     fn check(resp: reqwest::blocking::Response) -> Result<Value> {
@@ -248,7 +315,7 @@ impl HttpBackend {
             let mut q = query.clone();
             q.push(("limit".into(), PAGE.to_string()));
             q.push(("offset".into(), offset.to_string()));
-            let body = Self::check(self.req(reqwest::Method::GET, path).query(&q).send()?)?;
+            let body = self.send(reqwest::Method::GET, path, &|rb| rb.query(&q))?;
             let rows = body.get("data").and_then(|d| d.as_array()).cloned().unwrap_or_default();
             let n = rows.len();
             offset += n;
@@ -303,7 +370,7 @@ impl Backend for HttpBackend {
         if self.dry_run {
             return Ok(json!({"id": "hours:dry-run"}));
         }
-        let v = Self::check(self.req(reqwest::Method::POST, "/hours/hours").json(body).send()?)?;
+        let v = self.send(reqwest::Method::POST, "/hours/hours", &|rb| rb.json(body))?;
         Ok(v.get("data").cloned().unwrap_or(v))
     }
 
@@ -311,7 +378,7 @@ impl Backend for HttpBackend {
         if self.dry_run {
             return Ok(());
         }
-        Self::check(self.req(reqwest::Method::DELETE, &format!("/hours/hours/{id}")).send()?)?;
+        self.send(reqwest::Method::DELETE, &format!("/hours/hours/{id}"), &|rb| rb)?;
         Ok(())
     }
 }

@@ -16,6 +16,8 @@ pub struct Config {
     pub url: String,
     pub key: String,
     pub secret: String,
+    /// `auth=oauth`: log in through the browser instead of key/secret
+    pub oauth: bool,
     /// TAG -> other TAG (`[simplicate.project_aliases]`)
     pub aliases: HashMap<String, String>,
     /// TAG -> simplicate project number (`[simplicate.project_numbers]`)
@@ -100,12 +102,17 @@ impl Config {
             url: get("simplicate", "url").trim_end_matches('/').to_string(),
             key: get("simplicate", "key"),
             secret: get("simplicate", "secret"),
+            oauth: get("simplicate", "auth").eq_ignore_ascii_case("oauth"),
             aliases: map("simplicate.project_aliases", true),
             project_numbers: map("simplicate.project_numbers", false),
             tickets: map("simplicate.tickets", true),
             path: None,
         };
-        for (name, val) in [("user", &cfg.user), ("url", &cfg.url), ("key", &cfg.key), ("secret", &cfg.secret)] {
+        let mut required = vec![("user", &cfg.user), ("url", &cfg.url)];
+        if !cfg.oauth {
+            required.extend([("key", &cfg.key), ("secret", &cfg.secret)]);
+        }
+        for (name, val) in required {
             if val.is_empty() {
                 bail!("missing `{name}` in [simplicate] section of {}", config_path().display());
             }
@@ -182,10 +189,21 @@ pub fn write_preserving(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// How a fresh config authenticates.
+pub enum Auth<'a> {
+    /// browser login; tokens are kept outside the config
+    OAuth,
+    Key { key: &'a str, secret: &'a str },
+}
+
 /// Contents of a fresh `~/.timesheet`.
-pub fn initial_config(user: &str, url: &str, key: &str, secret: &str) -> String {
+pub fn initial_config(user: &str, url: &str, auth: Auth) -> String {
+    let creds = match auth {
+        Auth::OAuth => "auth=oauth\n".to_string(),
+        Auth::Key { key, secret } => format!("key={key}\nsecret={secret}\n"),
+    };
     format!(
-        "[simplicate]\nuser={user}\nurl={url}\nkey={key}\nsecret={secret}\n\n\
+        "[simplicate]\nuser={user}\nurl={url}\n{creds}\n\
          [simplicate.project_aliases]\n\n\
          [simplicate.project_numbers]\n"
     )
@@ -214,7 +232,7 @@ mod tests {
 
     #[test]
     fn initial_config_parses() {
-        let text = initial_config("Jane Doe", DEFAULT_URL, "k", "s");
+        let text = initial_config("Jane Doe", DEFAULT_URL, Auth::Key { key: "k", secret: "s" });
         let cfg = Config::parse(&text).unwrap();
         assert_eq!(cfg.url, DEFAULT_URL);
         assert!(cfg.project_numbers.is_empty());
@@ -227,7 +245,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("timesheet-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("timesheet");
-        std::fs::write(&path, initial_config("J", DEFAULT_URL, "k", "s")).unwrap();
+        std::fs::write(&path, initial_config("J", DEFAULT_URL, Auth::Key { key: "k", secret: "s" })).unwrap();
         let mut cfg = Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         cfg.path = Some(path.clone());
         cfg.set_project_number("web", "400-001").unwrap();
@@ -262,5 +280,14 @@ mod tests {
     #[test]
     fn missing_credentials_is_error() {
         assert!(Config::parse("[simplicate]\nuser=x\n").is_err());
+        assert!(Config::parse("[simplicate]\nuser=x\nurl=https://x\n").is_err());
+    }
+
+    #[test]
+    fn oauth_needs_no_key() {
+        let cfg = Config::parse(&initial_config("Jane Doe", DEFAULT_URL, Auth::OAuth)).unwrap();
+        assert!(cfg.oauth);
+        assert!(cfg.key.is_empty() && cfg.secret.is_empty());
+        assert!(!Config::parse("[simplicate]\nuser=x\nurl=https://x\nkey=k\nsecret=s\n").unwrap().oauth);
     }
 }

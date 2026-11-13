@@ -109,8 +109,9 @@ tool, you can't log on future dates or on dates more than 60 days back.
 
 ## Config (`~/.timesheet`)
 
-On the first run, without a config file, a setup screen asks for your name, API key and secret. It
-checks them against Simplicate and writes the file (mode 600) with
+On the first run, without a config file, a setup screen asks for your name and lets you log in with
+your Simplicate account in the browser. Ctrl+K switches to an API key and secret instead. It checks
+your name against Simplicate and writes the file (mode 600) with
 `url=https://labdigital.simplicate.nl/api/v2` and empty `project_aliases` and `project_numbers` sections.
 An existing `[simplicate.tickets]` section (from the python tool) is still read.
 
@@ -118,8 +119,10 @@ An existing `[simplicate.tickets]` section (from the python tool) is still read.
 [simplicate]
 user=<Full Name as defined in Simplicate>
 url=https://labdigital.simplicate.nl/api/v2
-key=<api key>
-secret=<api secret>
+auth=oauth
+# or, instead of auth=oauth:
+# key=<api key>
+# secret=<api secret>
 
 [simplicate.project_numbers]
 TECH=103-265
@@ -127,6 +130,22 @@ TECH=103-265
 [simplicate.project_aliases]
 LSF=LFS
 ```
+
+### Browser login (OAuth)
+
+With `auth=oauth`, timesheet uses Simplicate's OAuth login (authorization code + PKCE). This is the
+login Simplicate's MCP server uses; its tokens also work for API v2.
+
+- **First use:** timesheet registers itself with Simplicate and opens your browser to log in. The
+  browser then returns to `http://localhost:<port>/callback`.
+- **Storage:** the login is kept in `~/.config/timesheet-rs/oauth.json` (mode 600), not in `~/.timesheet`.
+- **Expiry:** access tokens last an hour and are refreshed automatically, also across several running
+  timesheets. When Simplicate no longer accepts the refresh token, the browser opens again the next
+  time timesheet starts. If that happens while it's running, you get a message to restart it.
+- **Storage location:** `oauth.json` lives under `$XDG_CONFIG_HOME` when that's set, also on macOS.
+- **Switching an existing config:** replace `key`/`secret` with `auth=oauth`.
+- **Log out:** delete `oauth.json`.
+- **Python tool:** it doesn't support `auth=oauth`, so keep `key`/`secret` if you still use it.
 
 ## Development
 
