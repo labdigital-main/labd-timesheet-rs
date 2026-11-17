@@ -372,6 +372,7 @@ fn preview_line(app: &App) -> Line<'static> {
     // while typing a tag, describe what tab-completion would give
     let mut p = p;
     if !p.tag_done
+        && p.ticket.is_none()
         && !p.force
         && !app.cache.tags.contains_key(&p.tag)
         && let Some(c) = app.completions(&p.tag).into_iter().next()
@@ -406,7 +407,7 @@ fn preview_line(app: &App) -> Line<'static> {
                 spans.push(Span::styled(format!(" › {}", t.label), dim));
             }
         }
-        if p.summary.is_empty() && !m.summary.is_empty() && p.hours.is_some() && app.jira_title(&p.tag).is_none() {
+        if p.summary.is_empty() && !m.summary.is_empty() && p.hours.is_some() && p.ticket.is_none() {
             spans.push(Span::styled(format!("  “{}”", m.summary), dim.add_modifier(Modifier::ITALIC)));
         }
     } else if p.force {
@@ -432,7 +433,7 @@ fn preview_line(app: &App) -> Line<'static> {
         };
         spans.push(Span::styled(hint, dim));
     }
-    if let Some(t) = app.jira_title(&p.tag) {
+    if let Some(t) = app.jira_title(p.ticket.as_deref()) {
         spans.push(match t {
             JiraTitle::Found(title) => Span::styled(
                 format!("  “{}”", crate::jira::describe(title, &p.summary)),
@@ -480,7 +481,7 @@ fn draw_dropdown(f: &mut Frame, app: &App, input: Rect) {
     }
     f.render_widget(Clear, r);
     let title = if services {
-        let tag = tok.split('/').next().unwrap_or("").trim_end_matches('!').to_uppercase();
+        let tag = crate::complete::resolve_tag(tok.split('/').next().unwrap_or(""));
         let name = app
             .project_id_for_tag(&tag)
             .and_then(|pid| app.memo(&tag).map(|m| m.project.name.clone()).or_else(|| app.open_projects.iter().find(|p| p.id == pid).map(|p| p.name.clone())))

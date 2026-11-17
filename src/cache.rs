@@ -48,7 +48,26 @@ impl Cache {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
         cache.path = path;
+        cache.fold_tickets();
         cache
+    }
+
+    /// Ticket tags (`ABC-123`) are remembered under their prefix (`ABC`): fold
+    /// entries older versions kept per ticket into it (the most recent wins;
+    /// a ticket's note isn't carried over).
+    pub fn fold_tickets(&mut self) {
+        let tickets: Vec<String> = self.tags.keys().filter(|t| crate::jira::split_ticket(t).is_some()).cloned().collect();
+        for t in tickets {
+            let Some(mut memo) = self.tags.remove(&t) else { continue };
+            let Some((prefix, _)) = crate::jira::split_ticket(&t) else { continue };
+            match self.tags.get(&prefix) {
+                Some(have) if have.used >= memo.used => {}
+                have => {
+                    memo.summary = have.map(|h| h.summary.clone()).unwrap_or_default();
+                    self.tags.insert(prefix, memo);
+                }
+            }
+        }
     }
 
     pub fn save(&self) {
@@ -80,6 +99,11 @@ impl Cache {
         rows.sort_by(|a, b| b.start_date.cmp(&a.start_date));
         for h in rows {
             let Some((tag, summary)) = h.tag_and_summary() else { continue };
+            // tickets are remembered under their prefix, without the ticket's note
+            let (tag, summary) = match crate::jira::split_ticket(&tag) {
+                Some((prefix, _)) => (prefix, String::new()),
+                None => (tag, summary),
+            };
             if self.tags.contains_key(&tag) {
                 continue;
             }
@@ -169,6 +193,28 @@ mod tests {
         assert_eq!(m.service.as_ref().unwrap().id, "service:rensa-dev");
         assert_eq!(m.summary, "api work");
         assert_eq!(c.tags_by_recency()[0], "RENSA");
+    }
+
+    #[test]
+    fn tickets_are_remembered_under_their_prefix() {
+        let memo = |pid: &str, summary: &str, used: i64| TagMemo {
+            project: Project { id: pid.into(), ..Default::default() },
+            summary: summary.into(),
+            used,
+            ..Default::default()
+        };
+        let mut c = Cache::default();
+        c.tags.insert("ABC".into(), memo("p:old", "abc note", 1));
+        c.tags.insert("ABC-1".into(), memo("p:new", "ticket 1 note", 5));
+        c.tags.insert("ABC-2".into(), memo("p:older", "ticket 2 note", 3));
+        c.tags.insert("XYZ-9".into(), memo("p:x", "ticket 9 note", 2));
+        c.tags.insert("103-265".into(), memo("p:n", "", 1));
+        c.fold_tickets();
+        let mut keys: Vec<&String> = c.tags.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["103-265", "ABC", "XYZ"]);
+        assert_eq!((c.tags["ABC"].project.id.as_str(), c.tags["ABC"].summary.as_str()), ("p:new", "abc note"));
+        assert_eq!((c.tags["XYZ"].project.id.as_str(), c.tags["XYZ"].summary.as_str()), ("p:x", ""));
     }
 
     #[test]

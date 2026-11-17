@@ -34,6 +34,16 @@ pub struct Parsed {
     pub tag_done: bool,
     /// `tag/service` -> service query
     pub service: Option<String>,
+    /// the ticket key (`ABC-123`) when the tag is a ticket; `tag` is then its prefix
+    /// (`ABC`), which resolves and is remembered like any other tag
+    pub ticket: Option<String>,
+}
+
+impl Parsed {
+    /// The tag as written in the note: the ticket key, else the tag.
+    pub fn label(&self) -> &str {
+        self.ticket.as_deref().unwrap_or(&self.tag)
+    }
 }
 
 pub fn parse_line(text: &str, cfg: &Config) -> Option<Parsed> {
@@ -52,6 +62,10 @@ pub fn parse_line(text: &str, cfg: &Config) -> Option<Parsed> {
     if let Some(t) = cfg.tickets.get(&tag) {
         tag = t.clone();
     }
+    let ticket = jira::split_ticket(&tag).map(|(prefix, key)| {
+        tag = prefix;
+        key
+    });
     let (hours, summary) = match rest.map(str::trim_start) {
         Some(r) if !r.is_empty() => {
             let mut p = r.splitn(2, char::is_whitespace);
@@ -61,7 +75,7 @@ pub fn parse_line(text: &str, cfg: &Config) -> Option<Parsed> {
         _ => (None, String::new()),
     };
     let tag_done = rest.is_some() || token.contains('/');
-    Some(Parsed { tag, force, hours, summary, tag_done, service })
+    Some(Parsed { tag, force, hours, summary, tag_done, service, ticket })
 }
 
 pub fn make_note(tag: &str, summary: &str) -> String {
@@ -157,7 +171,7 @@ pub struct Draft {
     pub prefer_type: Option<String>,
     /// `tag/service` query
     pub service_query: Option<String>,
-    /// Jira ticket key when the tag is a ticket (`ABC-123`)
+    /// ticket key (`ABC-123`) when the tag is a ticket; `tag` is then its prefix
     pub ticket: Option<String>,
     /// note as typed (without the remembered one), combined with the ticket title
     pub typed: String,
@@ -420,7 +434,7 @@ impl App {
                     let what = format!(
                         "{} on {} · {}",
                         fmt_hm(d.hours),
-                        d.tag,
+                        d.ticket.as_deref().unwrap_or(&d.tag),
                         d.service.as_ref().map(|s| s.name.as_str()).unwrap_or("")
                     );
                     let (prefix, updated) =
@@ -512,9 +526,9 @@ impl App {
             return;
         }
         if self.jira_enabled
-            && let Some(key) = jira::ticket_key(&p.tag)
+            && let Some(key) = &p.ticket
         {
-            self.want_jira(&key);
+            self.want_jira(key);
         }
         if let Some(m) = self.memo(&p.tag) {
             let pid = m.project.id.clone();
@@ -541,12 +555,12 @@ impl App {
         });
     }
 
-    /// Title of the ticket a tag names, when known.
-    pub fn jira_title(&self, tag: &str) -> Option<&JiraTitle> {
+    /// Title of a ticket, when known.
+    pub fn jira_title(&self, ticket: Option<&str>) -> Option<&JiraTitle> {
         if !self.jira_enabled {
             return None;
         }
-        self.jira.get(&jira::ticket_key(tag)?)
+        self.jira.get(ticket?)
     }
 
     pub fn on_jira(&mut self, ev: jira::Event) {
@@ -615,7 +629,8 @@ impl App {
             service: Some(Named { id: service.id.clone(), name: service.name.clone() }),
             hourtype: Some(ht.hourstype.clone()),
             billable: ht.billable,
-            summary: if d.summary.is_empty() { old_summary } else { d.summary.clone() },
+            // a ticket's note belongs to that ticket, not to its prefix
+            summary: if d.summary.is_empty() || d.ticket.is_some() { old_summary } else { d.summary.clone() },
             used: chrono::Utc::now().timestamp(),
         };
         self.cache.tags.insert(d.tag.clone(), memo);
@@ -633,7 +648,7 @@ impl App {
         let Some(p) = self.parsed() else { return };
         let hours = match p.hours {
             None => {
-                self.toast(Level::Error, format!("how many hours on {}? e.g. `{} 1.30 what you did`", p.tag, p.tag.to_lowercase()));
+                self.toast(Level::Error, format!("how many hours on {}? e.g. `{} 1.30 what you did`", p.label(), p.label().to_lowercase()));
                 return;
             }
             Some(Err(e)) => {
@@ -642,7 +657,8 @@ impl App {
             }
             Some(Ok(h)) => h,
         };
-        let summary = if p.summary.is_empty() {
+        // a ticket doesn't reuse its prefix's note (that was about another ticket)
+        let summary = if p.summary.is_empty() && p.ticket.is_none() {
             self.cache.tags.get(&p.tag).map(|m| m.summary.clone()).unwrap_or_default()
         } else {
             p.summary.clone()
@@ -660,19 +676,18 @@ impl App {
             prefer_service: None,
             prefer_type: None,
             service_query: p.service.clone(),
-            ticket: None,
+            ticket: p.ticket.clone(),
             typed: p.summary.clone(),
         };
         if self.jira_enabled
-            && let Some(key) = jira::ticket_key(&p.tag)
+            && let Some(key) = &p.ticket
         {
-            self.want_jira(&key);
-            draft.ticket = Some(key);
+            self.want_jira(key);
         }
         if let Some(old) = &self.editing {
             draft.replace = Some(old.id.clone());
             // keep project/service/type of the edited entry if the tag is unchanged
-            if self.tag_for_entry(old).as_deref() == Some(p.tag.as_str())
+            if self.tag_for_entry(old).as_deref() == Some(p.label())
                 && !p.force
                 && let Some(proj) = &old.project
             {
@@ -884,14 +899,14 @@ impl App {
                 &project.id,
                 &service.id,
                 &ht.hourstype.id,
-                &make_note(&d.tag, &summary),
+                &make_note(d.ticket.as_deref().unwrap_or(&d.tag), &summary),
                 d.date,
                 d.hours,
             );
             if self.inflight.contains("post") {
                 return;
             }
-            self.busy = Some(format!("logging {} on {}", fmt_hm(d.hours), d.tag));
+            self.busy = Some(format!("logging {} on {}", fmt_hm(d.hours), d.ticket.as_deref().unwrap_or(&d.tag)));
             self.send(Job::Post { body, replace: d.replace.clone() });
             return;
         }
@@ -1820,6 +1835,37 @@ mod tests {
         h.key(KeyCode::Enter);
         assert_eq!(h.backend.posted.len(), 3);
         assert_eq!(h.app.toast.as_ref().unwrap().level, Level::Error);
+    }
+
+    #[test]
+    fn ticket_tags_resolve_through_their_prefix() {
+        let p = parse_line("rensa-42 1 x", &cfg()).unwrap();
+        assert_eq!((p.tag.as_str(), p.ticket.as_deref(), p.label()), ("RENSA", Some("RENSA-42"), "RENSA-42"));
+        let p = parse_line("103-265 1", &cfg()).unwrap();
+        assert_eq!((p.tag.as_str(), p.ticket), ("103-265", None));
+
+        let mut h = Harness::new();
+        h.typ("rensa/hosting 1 support");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[0]["projectservice_id"], "service:rensa-ops");
+        // a ticket of RENSA reuses everything remembered for RENSA: no lookup, no pickers
+        h.typ("rensa-42 1");
+        assert!(h.app.dropdown().is_empty(), "nothing to complete on a ticket");
+        assert!(!h.app.lookups.contains_key("RENSA-42"));
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.backend.posted[1]["project_id"], "project:rensa");
+        assert_eq!(h.backend.posted[1]["projectservice_id"], "service:rensa-ops");
+        assert_eq!(h.backend.posted[1]["note"], "[RENSA-42]", "the prefix's note isn't reused for a ticket");
+        assert!(h.app.toast.as_ref().unwrap().text.contains("RENSA-42"));
+        // remembered under the prefix only; its note is kept
+        assert!(!h.app.cache.tags.contains_key("RENSA-42"));
+        assert_eq!(h.app.cache.tags["RENSA"].summary, "support");
+        // a service query works on a ticket too
+        h.typ("rensa-43/dev 1 fix");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[2]["projectservice_id"], "service:rensa-dev");
+        assert_eq!(h.backend.posted[2]["note"], "[RENSA-43] fix");
     }
 
     #[test]
