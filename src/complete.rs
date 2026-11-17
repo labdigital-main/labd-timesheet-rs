@@ -129,7 +129,8 @@ impl App {
     fn tag_completions(&self, tok: &str) -> Vec<Completion> {
         let bang = if tok.ends_with('!') { "!" } else { "" };
         let q = tok.trim_end_matches('!').to_uppercase();
-        if q.is_empty() {
+        // a complete ticket (`abc-123`) is what the user means: nothing to complete
+        if q.is_empty() || crate::jira::ticket_key(&q).is_some() {
             return vec![];
         }
         let m = SkimMatcherV2::default().ignore_case();
@@ -238,7 +239,7 @@ impl App {
     }
 
     fn service_completions(&self, tag_part: &str, q: &str) -> Vec<Completion> {
-        let tag = tag_part.trim_end_matches('!').to_uppercase();
+        let tag = resolve_tag(tag_part);
         let Some(list) = self.open_services_for_tag(&tag) else { return vec![] };
         let current = self.memo(&tag).and_then(|m| m.service.as_ref().map(|s| s.id.clone()));
         let mut found = if q.trim_end_matches('!').is_empty() { list } else { match_services(&list, q.trim_end_matches('!')) };
@@ -276,6 +277,13 @@ impl App {
         }
         self.prefetch();
     }
+}
+
+
+/// Tag a dropdown token resolves through: `abc-123!` -> `ABC`, `tech` -> `TECH`.
+pub fn resolve_tag(token: &str) -> String {
+    let tag = token.trim_end_matches('!').to_uppercase();
+    crate::jira::split_ticket(&tag).map(|(prefix, _)| prefix).unwrap_or(tag)
 }
 
 #[cfg(test)]

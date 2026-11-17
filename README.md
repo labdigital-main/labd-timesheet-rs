@@ -81,15 +81,19 @@ and without asking. Next time the tag goes straight to that project. Some detail
 ### Jira tickets
 
 A tag that looks like a Jira ticket (`abc-123`: letters, a dash, a number) gets the ticket's title
-from Jira as the description of the booking. The project is still found through the tag, as before
-(`ABC-123` → `ABC`). Numbers like `103-265` are project numbers, not tickets.
+from Jira as the description of the booking. Numbers like `103-265` are project numbers, not tickets.
+
+The part before the dash is an ordinary tag: `abc-123` resolves exactly like `abc`. It uses the same
+`~/.timesheet` entry, the same remembered project, service and hour type, and the same pickers. So once
+`abc` is known, every `abc-…` ticket is logged without questions. `abc-123/dev` picks a service as
+usual.
 
     abc-123 1.30           # → [ABC-123] Fix the login page
     abc-123 1.30 pairing   # → [ABC-123] Fix the login page — pairing
 
 - **Preview:** the title is looked up while you type and shown in the preview line.
-- **Typed notes:** what you type is added after the title, not dropped. The remembered note from
-  your previous entry for the tag isn't used when there's a title.
+- **Typed notes:** what you type is added after the title, not dropped. A ticket never reuses the
+  remembered note of `abc`, since that was about something else.
 - **Editing:** a note that already starts with the title isn't given the title a second time.
 - **Jira problems never block logging:** without a Jira login, for an unknown ticket, or when Jira
   doesn't answer within about 12 seconds, the entry is logged with your typed (or remembered) note,

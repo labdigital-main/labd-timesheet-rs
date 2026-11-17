@@ -45,6 +45,12 @@ pub fn ticket_key(tag: &str) -> Option<String> {
     ok.then(|| tag.to_ascii_uppercase())
 }
 
+/// `ABC-123` -> (`ABC`, `ABC-123`): the tag a ticket resolves through, and its key.
+pub fn split_ticket(tag: &str) -> Option<(String, String)> {
+    let key = ticket_key(tag)?;
+    Some((key.split_once('-')?.0.to_string(), key))
+}
+
 /// A title fit for a one-line note: no control characters, single spaces, bounded.
 pub fn clean_title(s: &str) -> String {
     let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
