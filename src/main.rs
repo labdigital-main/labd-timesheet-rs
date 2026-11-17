@@ -5,6 +5,7 @@ mod complete;
 mod config;
 mod hours;
 mod input;
+mod jira;
 mod oauth;
 mod resolve;
 mod setup;
@@ -20,6 +21,7 @@ timesheet — quick encoding of hours in Simplicate
 USAGE:
     timesheet [--dry-run] [--demo]
     timesheet --ls [TAG]
+    timesheet --jira-login
 
 OPTIONS:
     -n, --dry-run, --dry
@@ -27,18 +29,24 @@ OPTIONS:
                 and don't write ~/.timesheet or the cache
     --demo      run against built-in fake data (no network, no config needed)
     --ls [TAG]  list matching projects (and their services) for TAG, or all open projects
+    --jira-login
+                log in to Jira (Atlassian) in the browser, printing the link
     -h, --help  show this help
 
 Configuration is read from ~/.timesheet (shared with the python tool). With
 `auth=oauth` you log in through the browser; the login is kept in
 ~/.config/timesheet-rs/oauth.json.
+Tags that look like Jira tickets (ABC-123) get the ticket title as their
+description, read from `[jira] url` (default https://labdigital.atlassian.net;
+set `url=` to turn this off). The Jira login is kept in
+~/.config/timesheet-rs/jira-oauth.json.
 Choices are remembered in ~/.cache/timesheet-rs/cache.json.";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     // refuse anything unknown: a mistyped --dry-run must never run for real
-    const FLAGS: [&str; 9] = ["-h", "--help", "-V", "--version", "--demo", "--dry-run", "--dry", "-n", "--ls"];
+    const FLAGS: [&str; 10] = ["-h", "--help", "-V", "--version", "--demo", "--dry-run", "--dry", "-n", "--ls", "--jira-login"];
     let ls_arg = args.iter().position(|a| a == "--ls").map(|i| i + 1);
     for (i, a) in args.iter().enumerate() {
         if !FLAGS.contains(&a.as_str()) && Some(i) != ls_arg {
@@ -56,6 +64,17 @@ fn main() -> Result<()> {
     }
     let demo = has("--demo");
     let dry_run = has("--dry-run") || has("--dry") || has("-n");
+    if has("--jira-login") {
+        let site = match config::Config::load() {
+            Ok(cfg) => cfg.jira_site().map(String::from),
+            Err(_) => Some(jira::DEFAULT_URL.to_string()),
+        };
+        let Some(site) = site else {
+            eprintln!("timesheet: Jira is turned off (`[jira] url=` is empty in ~/.timesheet)");
+            std::process::exit(1);
+        };
+        return jira::login_interactive(&site);
+    }
     let today = chrono::Local::now().date_naive();
 
     // first run: create ~/.timesheet
@@ -81,7 +100,10 @@ fn main() -> Result<()> {
         let cfg = config::Config { user: "Demo User".into(), ..Default::default() };
         (cfg, Box::new(api::FakeBackend::demo()), cache::Cache::load(None))
     } else {
-        let cfg = config::Config::load()?;
+        let mut cfg = config::Config::load()?;
+        if !dry_run && let Err(e) = cfg.add_default_jira_url() {
+            eprintln!("timesheet: could not add the Jira url to ~/.timesheet: {e:#}");
+        }
         let backend = api::HttpBackend::new(cfg.clone(), dry_run)?;
         if cfg.oauth {
             // log in (or refresh) before the TUI takes over the terminal
@@ -108,6 +130,17 @@ fn main() -> Result<()> {
     }
     let mut app = app::App::new(cfg.clone(), cache, today);
     app.dry_run = dry_run;
+    let jira = match cfg.jira_site() {
+        Some(site) if !demo => match jira::JiraClient::new(site) {
+            Ok(client) => Some(jira::spawn(client)),
+            Err(e) => {
+                app.toast(app::Level::Error, format!("Jira is unavailable: {e:#}"));
+                None
+            }
+        },
+        _ => None,
+    };
+    app.jira_enabled = jira.is_some();
     let (jobs, events) = worker::spawn(backend, cfg);
 
     let mut terminal = terminal.unwrap_or_else(ratatui::init);
@@ -116,6 +149,11 @@ fn main() -> Result<()> {
         loop {
             for job in app.outbox.drain(..) {
                 let _ = jobs.send(job);
+            }
+            if let Some((keys, _)) = &jira {
+                for key in app.jira_outbox.drain(..) {
+                    let _ = keys.send(key);
+                }
             }
             terminal.draw(|f| ui::draw(f, &app, tick))?;
             if crossterm::event::poll(Duration::from_millis(80))? {
@@ -134,6 +172,12 @@ fn main() -> Result<()> {
             while let Ok(ev) = events.try_recv() {
                 app.on_event(ev);
             }
+            if let Some((_, titles)) = &jira {
+                while let Ok(ev) = titles.try_recv() {
+                    app.on_jira(ev);
+                }
+            }
+            app.tick();
             if app.quit {
                 return Ok(());
             }

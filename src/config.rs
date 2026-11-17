@@ -24,6 +24,8 @@ pub struct Config {
     pub project_numbers: HashMap<String, String>,
     /// TICKET -> other TICKET (`[simplicate.tickets]`)
     pub tickets: HashMap<String, String>,
+    /// `[jira] url`: None when missing, empty to turn Jira off
+    pub jira_url: Option<String>,
     /// file this config was read from (None: in-memory, e.g. --demo)
     pub path: Option<PathBuf>,
 }
@@ -50,6 +52,28 @@ impl Config {
             write_preserving(path, &set_key(&text, NUMBERS_SECTION, &tag, number))?;
         }
         self.project_numbers.insert(tag, number.to_string());
+        Ok(())
+    }
+
+    /// Jira site for ticket titles: `[jira] url`, the default when missing, None when empty.
+    pub fn jira_site(&self) -> Option<&str> {
+        match self.jira_url.as_deref() {
+            None => Some(crate::jira::DEFAULT_URL),
+            Some("") => None,
+            Some(u) => Some(u),
+        }
+    }
+
+    /// Write `[jira] url=<default>` to the file when it has no Jira url yet.
+    pub fn add_default_jira_url(&mut self) -> Result<()> {
+        if self.jira_url.is_some() {
+            return Ok(());
+        }
+        if let Some(path) = &self.path {
+            let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+            write_preserving(path, &set_key(&text, "jira", "url", crate::jira::DEFAULT_URL))?;
+        }
+        self.jira_url = Some(crate::jira::DEFAULT_URL.to_string());
         Ok(())
     }
 
@@ -106,6 +130,10 @@ impl Config {
             aliases: map("simplicate.project_aliases", true),
             project_numbers: map("simplicate.project_numbers", false),
             tickets: map("simplicate.tickets", true),
+            jira_url: sections
+                .get("jira")
+                .and_then(|items| items.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("url")))
+                .map(|(_, v)| v.trim_end_matches('/').to_string()),
             path: None,
         };
         let mut required = vec![("user", &cfg.user), ("url", &cfg.url)];
@@ -205,7 +233,9 @@ pub fn initial_config(user: &str, url: &str, auth: Auth) -> String {
     format!(
         "[simplicate]\nuser={user}\nurl={url}\n{creds}\n\
          [simplicate.project_aliases]\n\n\
-         [simplicate.project_numbers]\n"
+         [simplicate.project_numbers]\n\n\
+         [jira]\nurl={}\n",
+        crate::jira::DEFAULT_URL
     )
 }
 
@@ -289,5 +319,40 @@ mod tests {
         assert!(cfg.oauth);
         assert!(cfg.key.is_empty() && cfg.secret.is_empty());
         assert!(!Config::parse("[simplicate]\nuser=x\nurl=https://x\nkey=k\nsecret=s\n").unwrap().oauth);
+    }
+
+    #[test]
+    fn jira_url_default_and_off() {
+        let fresh = Config::parse(&initial_config("J", DEFAULT_URL, Auth::OAuth)).unwrap();
+        assert_eq!(fresh.jira_url.as_deref(), Some(crate::jira::DEFAULT_URL));
+        let base = "[simplicate]\nuser=x\nurl=https://x\nauth=oauth\n";
+        let missing = Config::parse(base).unwrap();
+        assert_eq!(missing.jira_url, None);
+        assert_eq!(missing.jira_site(), Some(crate::jira::DEFAULT_URL));
+        let off = Config::parse(&format!("{base}[jira]\nurl=\n")).unwrap();
+        assert_eq!(off.jira_site(), None);
+        let other = Config::parse(&format!("{base}[jira]\nurl=https://acme.atlassian.net/\n")).unwrap();
+        assert_eq!(other.jira_site(), Some("https://acme.atlassian.net"));
+    }
+
+    #[test]
+    fn default_jira_url_is_added_once() {
+        let dir = std::env::temp_dir().join(format!("timesheet-jira-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("timesheet");
+        let base = "[simplicate]\nuser=x\nurl=https://x\nauth=oauth\n\n[simplicate.project_numbers]\nA=1\n";
+        std::fs::write(&path, base).unwrap();
+        let mut cfg = Config::parse(base).unwrap();
+        cfg.path = Some(path.clone());
+        cfg.add_default_jira_url().unwrap();
+        cfg.add_default_jira_url().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{base}\n[jira]\nurl={}\n", crate::jira::DEFAULT_URL));
+        // an explicit empty url (Jira off) is left alone
+        let mut off = Config::parse(&format!("{base}[jira]\nurl=\n")).unwrap();
+        off.path = Some(path.clone());
+        off.add_default_jira_url().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

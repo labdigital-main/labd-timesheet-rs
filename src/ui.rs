@@ -1,6 +1,6 @@
 //! Rendering.
 
-use crate::app::{App, DAY_TARGET, Level, Mode, Picker};
+use crate::app::{App, DAY_TARGET, JiraTitle, Level, Mode, Picker};
 use crate::hours::fmt_hm;
 use chrono::{Datelike, Duration, NaiveDate};
 use ratatui::Frame;
@@ -406,7 +406,7 @@ fn preview_line(app: &App) -> Line<'static> {
                 spans.push(Span::styled(format!(" › {}", t.label), dim));
             }
         }
-        if p.summary.is_empty() && !m.summary.is_empty() && p.hours.is_some() {
+        if p.summary.is_empty() && !m.summary.is_empty() && p.hours.is_some() && app.jira_title(&p.tag).is_none() {
             spans.push(Span::styled(format!("  “{}”", m.summary), dim.add_modifier(Modifier::ITALIC)));
         }
     } else if p.force {
@@ -431,6 +431,17 @@ fn preview_line(app: &App) -> Line<'static> {
             None => format!("{} · new tag, will search Simplicate", p.tag),
         };
         spans.push(Span::styled(hint, dim));
+    }
+    if let Some(t) = app.jira_title(&p.tag) {
+        spans.push(match t {
+            JiraTitle::Found(title) => Span::styled(
+                format!("  “{}”", crate::jira::describe(title, &p.summary)),
+                Style::new().fg(ACCENT).add_modifier(Modifier::ITALIC),
+            ),
+            JiraTitle::Pending(_) => Span::styled("  reading Jira…", dim),
+            JiraTitle::Missing => Span::styled("  not found in Jira", Style::new().fg(WARN)),
+            JiraTitle::Failed(_) => Span::styled("  no Jira title", Style::new().fg(WARN)),
+        });
     }
     Line::from(spans)
 }

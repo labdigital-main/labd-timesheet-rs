@@ -8,6 +8,7 @@ use crate::cache::{Cache, Stats, TagMemo};
 use crate::config::Config;
 use crate::hours::{fmt_hm, parse_hours};
 use crate::input::LineInput;
+use crate::jira;
 use crate::resolve::{ProjectLookup, service_open};
 use crate::worker::{Event, Job, JobKind};
 use chrono::{Datelike, Duration, NaiveDate};
@@ -156,7 +157,24 @@ pub struct Draft {
     pub prefer_type: Option<String>,
     /// `tag/service` query
     pub service_query: Option<String>,
+    /// Jira ticket key when the tag is a ticket (`ABC-123`)
+    pub ticket: Option<String>,
+    /// note as typed (without the remembered one), combined with the ticket title
+    pub typed: String,
 }
+
+/// What we know about a Jira ticket's title.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JiraTitle {
+    Pending(Instant),
+    Found(String),
+    /// no such ticket (or not visible)
+    Missing,
+    Failed(String),
+}
+
+/// How long an entry waits for a ticket title before it's logged without one.
+pub const JIRA_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 
 #[derive(Debug, Clone)]
 pub enum Mode {
@@ -212,6 +230,11 @@ pub struct App {
     pub bound_tags: HashSet<String>,
     /// config change to mention when the entry is logged
     pub saved_note: Option<String>,
+    /// ticket titles are looked up in Jira
+    pub jira_enabled: bool,
+    pub jira: HashMap<String, JiraTitle>,
+    /// ticket keys to look up (sent to the Jira thread)
+    pub jira_outbox: Vec<String>,
     pub dry_run: bool,
     pub quit: bool,
 }
@@ -257,6 +280,9 @@ impl App {
             typeahead: Vec::new(),
             bound_tags: HashSet::new(),
             saved_note: None,
+            jira_enabled: false,
+            jira: HashMap::new(),
+            jira_outbox: Vec::new(),
             dry_run: false,
             quit: false,
         };
@@ -485,11 +511,79 @@ impl App {
         if !p.tag_done || p.tag.is_empty() {
             return;
         }
+        if self.jira_enabled
+            && let Some(key) = jira::ticket_key(&p.tag)
+        {
+            self.want_jira(&key);
+        }
         if let Some(m) = self.memo(&p.tag) {
             let pid = m.project.id.clone();
             self.prefetch_services(&pid);
         } else if !self.lookups.contains_key(&p.tag) && self.employee.is_some() {
             self.send(Job::Lookup { tag: p.tag.clone(), date: self.date });
+        }
+    }
+
+    /// Ask the Jira thread for a ticket's title (once; again after a failure
+    /// once a login has finished).
+    fn want_jira(&mut self, key: &str) {
+        if !self.jira.contains_key(key) {
+            self.jira.insert(key.to_string(), JiraTitle::Pending(Instant::now()));
+            self.jira_outbox.push(key.to_string());
+        }
+    }
+
+    /// Something to mention in the toast once the entry is logged.
+    fn add_note(&mut self, note: String) {
+        self.saved_note = Some(match self.saved_note.take() {
+            Some(n) => format!("{n} · {note}"),
+            None => note,
+        });
+    }
+
+    /// Title of the ticket a tag names, when known.
+    pub fn jira_title(&self, tag: &str) -> Option<&JiraTitle> {
+        if !self.jira_enabled {
+            return None;
+        }
+        self.jira.get(&jira::ticket_key(tag)?)
+    }
+
+    pub fn on_jira(&mut self, ev: jira::Event) {
+        match ev {
+            jira::Event::Title { key, result } => {
+                let t = match result {
+                    Ok(Some(t)) => JiraTitle::Found(t),
+                    Ok(None) => JiraTitle::Missing,
+                    Err(e) => JiraTitle::Failed(e),
+                };
+                self.jira.insert(key, t);
+                self.advance();
+            }
+            jira::Event::LoginStarted => self.toast(
+                Level::Info,
+                "Jira: log in in the browser tab that just opened to see ticket titles (or quit and run `timesheet --jira-login`)",
+            ),
+            jira::Event::LoginDone(Ok(())) => {
+                self.toast(Level::Success, "logged in to Jira");
+                // fetch again what failed for lack of a login
+                self.jira.retain(|_, t| !matches!(t, JiraTitle::Failed(_)));
+                self.prefetch();
+            }
+            jira::Event::LoginDone(Err(e)) => {
+                self.toast(Level::Error, format!("Jira login failed: {e} — run `timesheet --jira-login` to retry"))
+            }
+        }
+    }
+
+    /// Called regularly: stop waiting for a slow Jira.
+    pub fn tick(&mut self) {
+        let Some(key) = self.draft.as_ref().and_then(|d| d.ticket.clone()) else { return };
+        if let Some(JiraTitle::Pending(since)) = self.jira.get(&key)
+            && since.elapsed() > JIRA_WAIT
+        {
+            self.jira.insert(key, JiraTitle::Failed("Jira didn't answer in time".into()));
+            self.advance();
         }
     }
 
@@ -566,7 +660,15 @@ impl App {
             prefer_service: None,
             prefer_type: None,
             service_query: p.service.clone(),
+            ticket: None,
+            typed: p.summary.clone(),
         };
+        if self.jira_enabled
+            && let Some(key) = jira::ticket_key(&p.tag)
+        {
+            self.want_jira(&key);
+            draft.ticket = Some(key);
+        }
         if let Some(old) = &self.editing {
             draft.replace = Some(old.id.clone());
             // keep project/service/type of the edited entry if the tag is unchanged
@@ -760,13 +862,29 @@ impl App {
                 self.busy = Some("connecting to Simplicate".into());
                 return;
             };
+            if self.inflight.contains("post") {
+                return;
+            }
             let ht = d.hourtype.clone().unwrap();
+            let mut summary = d.summary.clone();
+            if let Some(key) = &d.ticket {
+                match self.jira.get(key).cloned() {
+                    Some(JiraTitle::Pending(_)) => {
+                        self.busy = Some(format!("reading {key} from Jira"));
+                        return;
+                    }
+                    Some(JiraTitle::Found(title)) => summary = jira::describe(&title, &d.typed),
+                    Some(JiraTitle::Missing) => self.add_note(format!("{key} not found in Jira")),
+                    Some(JiraTitle::Failed(e)) => self.add_note(format!("no Jira title: {e}")),
+                    None => {}
+                }
+            }
             let body = hours_payload(
                 &emp.id,
                 &project.id,
                 &service.id,
                 &ht.hourstype.id,
-                &make_note(&d.tag, &d.summary),
+                &make_note(&d.tag, &summary),
                 d.date,
                 d.hours,
             );
@@ -1310,6 +1428,88 @@ mod tests {
         h.key(KeyCode::Enter);
         assert!(matches!(h.app.mode, Mode::Normal));
         assert_eq!(h.backend.posted[1]["project_id"], "project:acme1");
+    }
+
+    fn jira_harness() -> Harness {
+        let mut h = Harness::new();
+        h.app.jira_enabled = true;
+        h.app.cfg.project_numbers.insert("ZZZ".into(), "400-001".into());
+        h
+    }
+
+    fn title(h: &mut Harness, key: &str, result: Result<Option<String>, String>) {
+        h.app.on_jira(jira::Event::Title { key: key.into(), result });
+        h.pump();
+    }
+
+    #[test]
+    fn jira_title_becomes_the_description() {
+        let mut h = jira_harness();
+        h.typ("zzz-7 1 pairing");
+        assert_eq!(h.app.jira_outbox, vec!["ZZZ-7".to_string()], "looked up while typing");
+        h.key(KeyCode::Enter);
+        assert!(h.backend.posted.is_empty(), "waits for the title");
+        assert!(h.app.busy.as_deref().unwrap_or_default().contains("Jira"));
+        title(&mut h, "ZZZ-7", Ok(Some("Fix login".into())));
+        assert_eq!(h.backend.posted[0]["note"], "[ZZZ-7] Fix login — pairing");
+        assert_eq!(h.backend.posted[0]["project_id"], "project:acme1", "project still comes from the tag");
+        // the remembered note doesn't replace the title; no second lookup
+        h.app.jira_outbox.clear();
+        h.typ("zzz-7 0.30");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[1]["note"], "[ZZZ-7] Fix login");
+        assert!(h.app.jira_outbox.is_empty());
+        // editing (^E) an entry whose note already holds the title
+        let i = h.app.day_entries().iter().position(|e| e.note == "[ZZZ-7] Fix login — pairing").expect("entry listed");
+        h.app.selected = Some(i);
+        h.app.on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        h.pump();
+        assert_eq!(h.app.input.text(), "zzz-7 1:00 Fix login — pairing");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[2]["note"], "[ZZZ-7] Fix login — pairing");
+        assert_eq!(h.backend.deleted.len(), 1, "old entry replaced");
+    }
+
+    #[test]
+    fn jira_trouble_never_blocks_logging() {
+        let mut h = jira_harness();
+        h.typ("zzz-8 1 typed note");
+        h.key(KeyCode::Enter);
+        title(&mut h, "ZZZ-8", Err("not logged in to Jira".into()));
+        assert_eq!(h.backend.posted[0]["note"], "[ZZZ-8] typed note");
+        assert!(h.app.toast.as_ref().unwrap().text.contains("no Jira title"), "{:?}", h.app.toast);
+        // unknown ticket
+        h.typ("zzz-9 1");
+        h.key(KeyCode::Enter);
+        title(&mut h, "ZZZ-9", Ok(None));
+        assert_eq!(h.backend.posted[1]["note"], "[ZZZ-9]");
+        assert!(h.app.toast.as_ref().unwrap().text.contains("not found in Jira"));
+        // a Jira that doesn't answer
+        h.typ("zzz-10 1 slow");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted.len(), 2);
+        h.app.jira.insert("ZZZ-10".into(), JiraTitle::Pending(Instant::now() - JIRA_WAIT - std::time::Duration::from_secs(1)));
+        h.app.tick();
+        h.pump();
+        assert_eq!(h.backend.posted[2]["note"], "[ZZZ-10] slow");
+        // after a login, failed titles are fetched again
+        h.app.jira_outbox.clear();
+        h.app.on_jira(jira::Event::LoginDone(Ok(())));
+        h.typ("zzz-8 1");
+        assert_eq!(h.app.jira_outbox, vec!["ZZZ-8".to_string()]);
+    }
+
+    #[test]
+    fn no_jira_lookups_when_off_or_not_a_ticket() {
+        let mut h = Harness::new();
+        h.typ("zzz-7 1");
+        assert!(h.app.jira_outbox.is_empty(), "jira disabled");
+        let mut h = jira_harness();
+        h.typ("tech 1 x");
+        h.typ("");
+        h.app.input.clear();
+        h.typ("103-265 1");
+        assert!(h.app.jira_outbox.is_empty(), "{:?}", h.app.jira_outbox);
     }
 
     #[test]

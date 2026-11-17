@@ -241,7 +241,7 @@ impl HttpBackend {
             return Ok(());
         }
         let origin = s.origin.clone();
-        let pending = crate::oauth::start_login(&self.http, &origin, Some(&s))?;
+        let pending = crate::oauth::start_login(&self.http, &origin, Some(&s), crate::oauth::SIMPLICATE)?;
         notice(&pending.url);
         *s = pending.wait()?;
         s.save(&self.session_path)

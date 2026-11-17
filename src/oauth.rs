@@ -1,4 +1,4 @@
-//! OAuth 2.0 login against Simplicate (authorization code + PKCE).
+//! OAuth 2.0 browser login (authorization code + PKCE) for Simplicate and Atlassian (Jira).
 //!
 //! Simplicate's authorization server isn't in their public docs. It's the one
 //! their MCP endpoint uses, but its tokens are accepted by API v2 as
@@ -6,8 +6,14 @@
 //! registration and refresh tokens. Redirect URIs must be on an allow-list, which
 //! accepts `http://localhost:<port>/callback` (not `127.0.0.1`).
 //!
-//! The session (client id, tokens) is kept in `~/.config/timesheet-rs/oauth.json`
-//! (`$XDG_CONFIG_HOME` when set), mode 600. It's never written to `~/.timesheet`.
+//! Atlassian's MCP server (`mcp.atlassian.com/v2/mcp`) names its authorization
+//! server (`auth.atlassian.com/<id>`) in its resource metadata. That one also
+//! allows public clients, dynamic registration and `localhost` redirects. It wants
+//! the MCP server as `resource` (RFC 8707) and refuses an explicit `scope`.
+//!
+//! Sessions (client id, tokens) are kept in `~/.config/timesheet-rs/` (`oauth.json`
+//! for Simplicate, `jira-oauth.json` for Atlassian; `$XDG_CONFIG_HOME` when set),
+//! mode 600. They're never written to `~/.timesheet`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -27,9 +33,21 @@ pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Refresh this long before the access token expires.
 const EXPIRY_MARGIN: i64 = 60;
 
+/// Who we log in to: shown on the browser page and in messages.
+#[derive(Debug, Clone, Copy)]
+pub struct Provider {
+    pub name: &'static str,
+    /// `scope` to request (None: the server's default)
+    pub scope: Option<&'static str>,
+    /// `resource` the token is for (RFC 8707), None: not sent
+    pub resource: Option<&'static str>,
+}
+
+pub const SIMPLICATE: Provider = Provider { name: "Simplicate", scope: Some("all"), resource: None };
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Session {
-    /// `https://<name>.simplicate.nl` this session belongs to
+    /// authorization server origin this session belongs to (`https://<name>.simplicate.nl`)
     pub origin: String,
     pub client_id: String,
     pub redirect_uri: String,
@@ -47,24 +65,35 @@ pub struct Session {
 pub enum Fresh {
     /// the access token is usable (maybe just refreshed)
     Ready,
-    /// no token, or Simplicate rejected the refresh token: log in again
+    /// no token, or the server rejected the refresh token: log in again
     NeedsLogin,
 }
 
 impl Session {
     /// `$XDG_CONFIG_HOME/timesheet-rs/oauth.json`, else `~/.config/…` (on macOS too).
     pub fn path() -> PathBuf {
+        Self::path_named("oauth.json")
+    }
+
+    /// `name` in the same directory as [`Session::path`].
+    pub fn path_named(name: &str) -> PathBuf {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config"))
-            .join("timesheet-rs/oauth.json")
+            .join("timesheet-rs")
+            .join(name)
     }
 
     /// The stored session for `origin`, if any.
     pub fn load(path: &Path, origin: &str) -> Option<Session> {
         let s: Session = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
         (s.origin == origin).then_some(s)
+    }
+
+    /// The stored session, whatever server it's for.
+    pub fn load_any(path: &Path) -> Option<Session> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
     }
 
     /// Write atomically, readable by the owner only.
@@ -153,7 +182,7 @@ fn token_request(http: &Client, endpoint: &str, form: &[(&str, &str)]) -> Result
         .post(endpoint)
         .form(form)
         .send()
-        .context("cannot reach the Simplicate login server")
+        .with_context(|| format!("cannot reach the login server at {}", host_of(endpoint)))
         .map_err(TokenError::Other)?;
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
@@ -263,6 +292,10 @@ fn listen(port: u16) -> std::io::Result<Vec<TcpListener>> {
     Ok(out)
 }
 
+fn host_of(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| url.to_string())
+}
+
 fn port_of(redirect_uri: &str) -> Option<u16> {
     url::Url::parse(redirect_uri).ok()?.port()
 }
@@ -277,23 +310,26 @@ fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()))
 }
 
-fn register(http: &Client, meta: &Metadata, redirect_uri: &str) -> Result<String> {
-    let endpoint = meta.registration_endpoint.as_deref().ok_or_else(|| anyhow!("Simplicate does not allow registering this app"))?;
-    let body = serde_json::json!({
+fn register(http: &Client, meta: &Metadata, redirect_uri: &str, provider: &Provider) -> Result<String> {
+    let name = provider.name;
+    let endpoint = meta.registration_endpoint.as_deref().ok_or_else(|| anyhow!("{name} does not allow registering this app"))?;
+    let mut body = serde_json::json!({
         "client_name": "timesheet (terminal)",
         "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
-        "scope": "all",
     });
-    let resp = http.post(endpoint).json(&body).send().context("cannot reach the Simplicate login server")?;
+    if let Some(scope) = provider.scope {
+        body["scope"] = scope.into();
+    }
+    let resp = http.post(endpoint).json(&body).send().with_context(|| format!("cannot reach the {name} login server"))?;
     let status = resp.status();
     let v: serde_json::Value = resp.json().unwrap_or_default();
     if !status.is_success() {
-        bail!("registering with Simplicate failed (HTTP {status}): {}", v.get("error_description").unwrap_or(&v));
+        bail!("registering with {name} failed (HTTP {status}): {}", v.get("error_description").unwrap_or(&v));
     }
-    v.get("client_id").and_then(|c| c.as_str()).map(String::from).ok_or_else(|| anyhow!("no client_id from Simplicate"))
+    v.get("client_id").and_then(|c| c.as_str()).map(String::from).ok_or_else(|| anyhow!("no client_id from {name}"))
 }
 
 /// Open `url` in the default browser (best effort).
@@ -312,7 +348,7 @@ pub fn open_browser(url: &str) {
 
 /// Start a browser login for `origin`. Reuses the registered client of
 /// `previous` when its redirect port is free, else registers a new one.
-pub fn start_login(http: &Client, origin: &str, previous: Option<&Session>) -> Result<Pending> {
+pub fn start_login(http: &Client, origin: &str, previous: Option<&Session>, provider: Provider) -> Result<Pending> {
     let meta = discover(http, origin)?;
     let reuse = previous.filter(|p| p.origin == origin && !p.client_id.is_empty());
     let (listeners, client_id, redirect_uri) =
@@ -321,7 +357,7 @@ pub fn start_login(http: &Client, origin: &str, previous: Option<&Session>) -> R
             None => {
                 let l = listen(0).context("cannot listen on localhost for the login callback")?;
                 let redirect = format!("http://localhost:{}/callback", l[0].local_addr()?.port());
-                let id = register(http, &meta, &redirect)?;
+                let id = register(http, &meta, &redirect, &provider)?;
                 (l, id, redirect)
             }
         };
@@ -329,14 +365,21 @@ pub fn start_login(http: &Client, origin: &str, previous: Option<&Session>) -> R
     let verifier = random_b64(48)?;
     let state = random_b64(16)?;
     let mut url = url::Url::parse(&meta.authorization_endpoint).context("invalid authorization endpoint")?;
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", &client_id)
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("scope", "all")
-        .append_pair("state", &state)
-        .append_pair("code_challenge", &pkce_challenge(&verifier))
-        .append_pair("code_challenge_method", "S256");
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("response_type", "code")
+            .append_pair("client_id", &client_id)
+            .append_pair("redirect_uri", &redirect_uri);
+        if let Some(scope) = provider.scope {
+            q.append_pair("scope", scope);
+        }
+        if let Some(resource) = provider.resource {
+            q.append_pair("resource", resource);
+        }
+        q.append_pair("state", &state)
+            .append_pair("code_challenge", &pkce_challenge(&verifier))
+            .append_pair("code_challenge_method", "S256");
+    }
     let url = url.to_string();
 
     let (tx, rx) = channel();
@@ -345,18 +388,18 @@ pub fn start_login(http: &Client, origin: &str, previous: Option<&Session>) -> R
     let http = http.clone();
     let origin = origin.to_string();
     std::thread::spawn(move || {
-        let result = wait_for_code(&listeners, &state, &meta.issuer, &flag).and_then(|code| {
-            let t = token_request(
-                &http,
-                &meta.token_endpoint,
-                &[
-                    ("grant_type", "authorization_code"),
-                    ("code", &code),
-                    ("redirect_uri", &redirect_uri),
-                    ("client_id", &client_id),
-                    ("code_verifier", &verifier),
-                ],
-            )?;
+        let result = wait_for_code(&listeners, &state, &meta.issuer, provider.name, &flag).and_then(|code| {
+            let mut form = vec![
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("redirect_uri", redirect_uri.as_str()),
+                ("client_id", client_id.as_str()),
+                ("code_verifier", verifier.as_str()),
+            ];
+            if let Some(resource) = provider.resource {
+                form.push(("resource", resource));
+            }
+            let t = token_request(&http, &meta.token_endpoint, &form)?;
             let token_endpoint = meta.token_endpoint.clone();
             let mut s = Session { origin, client_id, redirect_uri, token_endpoint, ..Default::default() };
             s.apply(t);
@@ -369,7 +412,7 @@ pub fn start_login(http: &Client, origin: &str, previous: Option<&Session>) -> R
 }
 
 /// Serve the loopback redirect until the browser delivers the code.
-fn wait_for_code(listeners: &[TcpListener], state: &str, issuer: &str, cancel: &AtomicBool) -> Result<String> {
+fn wait_for_code(listeners: &[TcpListener], state: &str, issuer: &str, name: &str, cancel: &AtomicBool) -> Result<String> {
     let deadline = Instant::now() + LOGIN_TIMEOUT;
     while Instant::now() < deadline {
         if cancel.load(Ordering::Relaxed) {
@@ -377,7 +420,7 @@ fn wait_for_code(listeners: &[TcpListener], state: &str, issuer: &str, cancel: &
         }
         for l in listeners {
             if let Ok((stream, _)) = l.accept()
-                && let Some(outcome) = handle_callback(stream, state, issuer)
+                && let Some(outcome) = handle_callback(stream, state, issuer, name)
             {
                 return outcome;
             }
@@ -389,7 +432,7 @@ fn wait_for_code(listeners: &[TcpListener], state: &str, issuer: &str, cancel: &
 
 /// One request on the loopback server: `None` for anything that isn't the
 /// callback (favicon, stray requests), else the code or the error.
-fn handle_callback(mut stream: TcpStream, state: &str, issuer: &str) -> Option<Result<String>> {
+fn handle_callback(mut stream: TcpStream, state: &str, issuer: &str, name: &str) -> Option<Result<String>> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::new();
@@ -420,10 +463,10 @@ fn handle_callback(mut stream: TcpStream, state: &str, issuer: &str) -> Option<R
         );
         return None;
     }
-    let outcome = callback_outcome(&q, state, issuer);
+    let outcome = callback_outcome(&q, state, issuer, name);
     let (title, msg) = match &outcome {
-        Ok(_) => ("Logged in", "You're logged in to Simplicate. You can close this tab and go back to the terminal."),
-        Err(_) => ("Login failed", "Logging in to Simplicate failed. Go back to the terminal for details."),
+        Ok(_) => ("Logged in", format!("You're logged in to {name}. You can close this tab and go back to the terminal.")),
+        Err(_) => ("Login failed", format!("Logging in to {name} failed. Go back to the terminal for details.")),
     };
     let page = format!(
         "<!doctype html><meta charset=utf-8><title>timesheet · {title}</title>\
@@ -438,9 +481,9 @@ fn handle_callback(mut stream: TcpStream, state: &str, issuer: &str) -> Option<R
     Some(outcome)
 }
 
-fn callback_outcome(q: &std::collections::HashMap<String, String>, state: &str, issuer: &str) -> Result<String> {
+fn callback_outcome(q: &std::collections::HashMap<String, String>, state: &str, issuer: &str, name: &str) -> Result<String> {
     if let Some(e) = q.get("error") {
-        bail!("Simplicate refused the login: {}", q.get("error_description").unwrap_or(e));
+        bail!("{name} refused the login: {}", q.get("error_description").unwrap_or(e));
     }
     if q.get("state").map(String::as_str) != Some(state) {
         bail!("login response did not match this login (state mismatch)");
@@ -471,10 +514,10 @@ mod tests {
     #[test]
     fn callback_checks_state_and_issuer() {
         let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        assert_eq!(callback_outcome(&q(&[("code", "c"), ("state", "s"), ("iss", "https://i")]), "s", "https://i").unwrap(), "c");
-        assert!(callback_outcome(&q(&[("code", "c"), ("state", "x")]), "s", "https://i").is_err());
-        assert!(callback_outcome(&q(&[("code", "c"), ("state", "s"), ("iss", "https://evil")]), "s", "https://i").is_err());
-        assert!(callback_outcome(&q(&[("error", "access_denied"), ("state", "s")]), "s", "https://i").is_err());
+        assert_eq!(callback_outcome(&q(&[("code", "c"), ("state", "s"), ("iss", "https://i")]), "s", "https://i", "X").unwrap(), "c");
+        assert!(callback_outcome(&q(&[("code", "c"), ("state", "x")]), "s", "https://i", "X").is_err());
+        assert!(callback_outcome(&q(&[("code", "c"), ("state", "s"), ("iss", "https://evil")]), "s", "https://i", "X").is_err());
+        assert!(callback_outcome(&q(&[("error", "access_denied"), ("state", "s")]), "s", "https://i", "X").is_err());
     }
 
     #[test]
@@ -491,7 +534,7 @@ mod tests {
                 let _ = s.read_to_string(&mut resp);
             }
         });
-        assert_eq!(wait_for_code(&listeners, "st8", "https://i", &cancel).unwrap(), "abc");
+        assert_eq!(wait_for_code(&listeners, "st8", "https://i", "X", &cancel).unwrap(), "abc");
         client.join().unwrap();
     }
 
