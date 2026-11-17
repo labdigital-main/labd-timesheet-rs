@@ -45,6 +45,7 @@ Or build it yourself:
     timesheet --dry-run    # real data, but nothing is posted, deleted or saved (also --dry, -n)
     timesheet --demo       # fake data, no network, no config needed
     timesheet --ls [TAG]   # show what TAG resolves to (or all open projects)
+    timesheet --jira-login # log in to Jira in the browser (prints the link)
 
 Type `tag hours [note]` and press Enter:
 
@@ -76,6 +77,30 @@ and without asking. Next time the tag goes straight to that project. Some detail
 - Picking a project from the completion dropdown saves it the same way when you press Enter to log.
 - Picked the wrong one? `tag!` (or Alt+Enter) shows all open projects again, and the new choice replaces the line.
 - With `--dry-run` nothing is written: the toast says what would have been added.
+
+### Jira tickets
+
+A tag that looks like a Jira ticket (`abc-123`: letters, a dash, a number) gets the ticket's title
+from Jira as the description of the booking. The project is still found through the tag, as before
+(`ABC-123` → `ABC`). Numbers like `103-265` are project numbers, not tickets.
+
+    abc-123 1.30           # → [ABC-123] Fix the login page
+    abc-123 1.30 pairing   # → [ABC-123] Fix the login page — pairing
+
+- **Preview:** the title is looked up while you type and shown in the preview line.
+- **Typed notes:** what you type is added after the title, not dropped. The remembered note from
+  your previous entry for the tag isn't used when there's a title.
+- **Editing:** a note that already starts with the title isn't given the title a second time.
+- **Jira problems never block logging:** without a Jira login, for an unknown ticket, or when Jira
+  doesn't answer within about 12 seconds, the entry is logged with your typed (or remembered) note,
+  and the toast says why.
+- **Login:** OAuth in the browser, through Atlassian's MCP login server, so no Atlassian app or API
+  token is needed. The first ticket tag you type opens the browser. To log in from the shell
+  instead, where you can copy the link, run `timesheet --jira-login`. The login is kept in
+  `~/.config/timesheet-rs/jira-oauth.json` (mode 600). Delete that file to log out.
+- **Site:** `[jira] url` in `~/.timesheet`, default `https://labdigital.atlassian.net`. It's added to
+  an existing config on the next start (not with `--dry-run`). Set `url=` (empty) to turn Jira off.
+- `--demo` never contacts Jira. `--dry-run` still reads titles, since that's read-only.
 
 ### Hours
 
@@ -129,6 +154,9 @@ TECH=103-265
 
 [simplicate.project_aliases]
 LSF=LFS
+
+[jira]
+url=https://labdigital.atlassian.net
 ```
 
 ### Browser login (OAuth)

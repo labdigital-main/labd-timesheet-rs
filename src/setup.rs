@@ -223,7 +223,7 @@ fn ensure_login(form: &mut Form) -> Result<bool> {
     {
         return Ok(true);
     }
-    form.pending = Some(oauth::start_login(&http, &origin, have.as_ref())?);
+    form.pending = Some(oauth::start_login(&http, &origin, have.as_ref(), oauth::SIMPLICATE)?);
     Ok(false)
 }
 
