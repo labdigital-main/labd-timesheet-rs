@@ -7,6 +7,7 @@ mod config;
 #[cfg(feature = "gui")]
 mod gui;
 mod hours;
+mod i18n;
 mod input;
 mod jira;
 mod mcp;
@@ -21,6 +22,7 @@ mod worker;
 
 use anyhow::Result;
 use std::time::Duration;
+
 
 const HELP: &str = "\
 timesheet — quick encoding of hours in Simplicate
@@ -90,6 +92,8 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let demo = has("--demo");
+    // the language: chosen before (F3), else the system's
+    i18n::set(i18n::load_choice().lang());
     let force_gui = has("--gui");
     let force_tui = has("--tui") || has("-t");
     if force_gui && force_tui {

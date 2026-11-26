@@ -3,6 +3,7 @@
 use crate::app::{App, Balance, DAY_TARGET, JiraTitle, Level, Mode, Picker};
 use crate::review::{Review, Status};
 use crate::hours::fmt_hm;
+use crate::t;
 use chrono::{Datelike, Duration, NaiveDate};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
@@ -59,13 +60,13 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
                 Line::raw(""),
                 Line::from(vec![
                     Span::styled(" y ", Style::new().fg(Color::Black).bg(ERR).bold()),
-                    Span::raw(" delete    "),
+                    Span::raw(format!(" {}    ", t!("ui.delete"))),
                     Span::styled(" n ", Style::new().fg(Color::Black).bg(DIM).bold()),
-                    Span::raw(" keep"),
+                    Span::raw(format!(" {}", t!("ui.keep"))),
                 ]),
             ]);
             f.render_widget(
-                Paragraph::new(text).block(popup_block(" Delete entry? ", ERR)).alignment(Alignment::Center),
+                Paragraph::new(text).block(popup_block(&format!(" {} ", t!("ui.delete_entry_q")), ERR)).alignment(Alignment::Center),
                 r,
             );
         }
@@ -87,15 +88,43 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
                 Line::raw(""),
                 Line::from(vec![
                     Span::styled(" y ", Style::new().fg(Color::Black).bg(OK).bold()),
-                    Span::raw(" yes    "),
+                    Span::raw(format!(" {}    ", t!("ui.yes"))),
                     Span::styled(" n ", Style::new().fg(Color::Black).bg(DIM).bold()),
-                    Span::raw(" no"),
+                    Span::raw(format!(" {}", t!("ui.no"))),
                 ]),
             ]);
-            f.render_widget(Paragraph::new(text).block(popup_block(" Remember? ", ACCENT)).alignment(Alignment::Center), r);
+            f.render_widget(Paragraph::new(text).block(popup_block(&format!(" {} ", t!("ui.remember_q")), ACCENT)).alignment(Alignment::Center), r);
         }
+        Mode::Language(sel) => draw_language(f, app, *sel, area),
         Mode::Normal => {}
     }
+}
+
+/// F3: the languages, each named in itself; the current choice marked.
+fn draw_language(f: &mut Frame, app: &App, sel: usize, area: Rect) {
+    let options = crate::app::language_options();
+    let r = centered(area, 44, options.len() as u16 + 4);
+    f.render_widget(Clear, r);
+    let title = format!(" {} ", t!("lang.title"));
+    let block = popup_block(&title, ACCENT)
+        .title_bottom(Line::from(Span::styled(format!(" {} ", t!("lang.keys")), Style::new().fg(DIM))).centered());
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let items: Vec<ListItem> = options
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mark = if *c == app.language { "● " } else { "  " };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{} ", i + 1), Style::new().fg(DIM)),
+                Span::styled(mark, Style::new().fg(OK)),
+                Span::raw(crate::app::language_label(*c)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)).highlight_symbol("▌ ");
+    let mut state = ListState::default().with_selected(Some(sel));
+    f.render_stateful_widget(list, inner, &mut state);
 }
 
 fn draw_review(f: &mut Frame, rv: &Review, area: Rect) {
@@ -104,7 +133,7 @@ fn draw_review(f: &mut Frame, rv: &Review, area: Rect) {
     f.render_widget(Clear, r);
     let title = rv.title();
     let block = popup_block(&title, ACCENT).title_bottom(
-        Line::from(Span::styled(" ⏎ book · n skip · e edit first · ↑↓ move · esc close ", Style::new().fg(DIM))).centered(),
+        Line::from(Span::styled(format!(" {} ", t!("ui.review_keys")), Style::new().fg(DIM))).centered(),
     );
     let inner = block.inner(r);
     f.render_widget(block, r);
@@ -159,16 +188,16 @@ fn fit(text: &str, width: usize) -> String {
 fn draw_panel(f: &mut Frame, app: &App, area: Rect) {
     let b = app.week_breakdown();
     let legend = Line::from(vec![
-        Span::styled(" under", Style::new().fg(WARN)),
+        Span::styled(format!(" {}", t!("panel.under")), Style::new().fg(WARN)),
         Span::styled(" · ", Style::new().fg(DIM)),
-        Span::styled("on plan", Style::new().fg(OK)),
+        Span::styled(t!("panel.on_plan"), Style::new().fg(OK)),
         Span::styled(" · ", Style::new().fg(DIM)),
-        Span::styled("over ", Style::new().fg(ERR)),
+        Span::styled(format!("{} ", t!("panel.over")), Style::new().fg(ERR)),
     ]);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(DIM))
-        .title(Span::styled(format!(" week {} by project ", app.date.iso_week().week()), Style::new().fg(ACCENT).bold()))
+        .title(Span::styled(format!(" {} ", t!("panel.title", week = app.date.iso_week().week())), Style::new().fg(ACCENT).bold()))
         .title_bottom(legend.centered())
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
@@ -182,14 +211,14 @@ fn draw_panel(f: &mut Frame, app: &App, area: Rect) {
     }
     let target = DAY_TARGET * 5.0;
     let total_style = if b.booked >= target - 0.01 { Style::new().fg(OK).bold() } else { Style::new().bold() };
-    foot.push(two_cols("booked", Span::styled(format!("{} / {}", fmt_hm(b.booked), fmt_hm(target)), total_style), w));
+    foot.push(two_cols(&t!("panel.booked"), Span::styled(format!("{} / {}", fmt_hm(b.booked), fmt_hm(target)), total_style), w));
     let planned = match (b.planned, b.planning_failed) {
         (Some(p), _) if p > 0.0 => Span::styled(fmt_hm(p), Style::new().fg(Color::White)),
-        (Some(_), _) => Span::styled("nothing", Style::new().fg(DIM)),
-        (None, true) => Span::styled("unavailable", Style::new().fg(DIM)),
+        (Some(_), _) => Span::styled(t!("panel.nothing"), Style::new().fg(DIM)),
+        (None, true) => Span::styled(t!("panel.unavailable"), Style::new().fg(DIM)),
         (None, false) => Span::styled("…", Style::new().fg(DIM)),
     };
-    foot.push(two_cols("planned", planned, w));
+    foot.push(two_cols(&t!("panel.planned"), planned, w));
 
     let room = (inner.height as usize).saturating_sub(foot.len());
     // two lines per project when they fit, else one
@@ -212,7 +241,7 @@ fn draw_panel(f: &mut Frame, app: &App, area: Rect) {
             match r.planned {
                 Some(p) if r.balance() != Balance::OnPlan => spans.push(Span::styled(format!("  {}", signed_hm(r.booked - p)), Style::new().fg(color))),
                 Some(_) => spans.push(Span::styled("  ✓", Style::new().fg(OK))),
-                None => spans.push(Span::styled("  not planned", Style::new().fg(DIM))),
+                None => spans.push(Span::styled(format!("  {}", t!("panel.not_planned")), Style::new().fg(DIM))),
             }
             lines.push(Line::from(spans));
         } else {
@@ -221,12 +250,12 @@ fn draw_panel(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     if b.rows.is_empty() {
-        lines.push(Line::from(Span::styled("nothing booked yet", Style::new().fg(DIM))));
+        lines.push(Line::from(Span::styled(t!("panel.nothing_booked"), Style::new().fg(DIM))));
     }
     if lines.len() > room {
         let hidden = lines.len() - room + 1;
         lines.truncate(room.saturating_sub(1));
-        lines.push(Line::from(Span::styled(format!("… {hidden} more lines (widen or heighten)"), Style::new().fg(DIM))));
+        lines.push(Line::from(Span::styled(t!("panel.more_lines", count = hidden), Style::new().fg(DIM))));
     }
     lines.resize(room, Line::raw(""));
     lines.extend(foot);
@@ -258,8 +287,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Block::new().style(bg), area);
     let who = match &app.employee {
         Some(e) => Span::styled(format!("  {}", e.name), Style::new().fg(Color::White)),
-        None if app.init_error => Span::styled("  offline", Style::new().fg(ERR)),
-        None => Span::styled("  connecting…", Style::new().fg(DIM)),
+        None if app.init_error => Span::styled(format!("  {}", t!("ui.offline")), Style::new().fg(ERR)),
+        None => Span::styled(format!("  {}", t!("ui.connecting")), Style::new().fg(DIM)),
     };
     let mut left = vec![Span::styled(" ◷ timesheet ", Style::new().fg(Color::Black).bg(ACCENT).bold()), who];
     if app.dry_run {
@@ -268,13 +297,14 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(left)), area);
 
     let rel = match (app.today - app.date).num_days() {
-        0 => "today".to_string(),
-        1 => "yesterday".to_string(),
-        n => format!("{n} days ago"),
+        0 => t!("ui.today"),
+        1 => t!("ui.yesterday"),
+        n => t!("ui.days_ago", count = n),
     };
     let right = Line::from(vec![
-        Span::styled(app.date.format("%A %-d %B %Y").to_string(), Style::new().fg(Color::White).bold()),
+        Span::styled(crate::i18n::date(app.date, "%A %-d %B %Y"), Style::new().fg(Color::White).bold()),
         Span::styled(format!("  {rel} "), Style::new().fg(DIM)),
+        Span::styled(format!(" {} ", crate::i18n::current().code().to_uppercase()), Style::new().fg(DIM)),
     ]);
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
 }
@@ -320,7 +350,7 @@ fn draw_week(f: &mut Frame, app: &App, area: Rect, tick: usize) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(DIM))
-        .title(Span::styled(format!(" week {} ", app.date.iso_week().week()), Style::new().fg(ACCENT).bold()))
+        .title(Span::styled(format!(" {} ", t!("ui.week", week = app.date.iso_week().week())), Style::new().fg(ACCENT).bold()))
         .title(Line::from(right).right_aligned())
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
@@ -333,7 +363,7 @@ fn draw_week(f: &mut Frame, app: &App, area: Rect, tick: usize) {
         let selected = d == app.date;
         let future = d > app.today;
         let weekend = i >= 5;
-        let label = format!("{} {}", d.format("%a"), d.day());
+        let label = format!("{} {}", crate::i18n::date(d, "%a"), d.day());
         let label_style = if selected {
             Style::new().fg(Color::Black).bg(ACCENT).bold()
         } else if d == app.today {
@@ -374,18 +404,18 @@ fn draw_entries(f: &mut Frame, app: &App, area: Rect, tick: usize) {
     let status = if total >= DAY_TARGET - 0.01 {
         Line::from(vec![
             Span::styled(" ✓ ", Style::new().fg(OK).bold()),
-            Span::styled(format!("{} logged ", fmt_hm(total)), Style::new().fg(OK)),
+            Span::styled(format!("{} ", t!("ui.logged", hours = fmt_hm(total))), Style::new().fg(OK)),
         ])
     } else {
         Line::from(vec![
-            Span::styled(format!(" {} logged", fmt_hm(total)), Style::new().bold()),
-            Span::styled(format!(" · {} to go ", fmt_hm(DAY_TARGET - total)), Style::new().fg(DIM)),
+            Span::styled(format!(" {}", t!("ui.logged", hours = fmt_hm(total))), Style::new().bold()),
+            Span::styled(format!(" · {} ", t!("ui.to_go", hours = fmt_hm(DAY_TARGET - total))), Style::new().fg(DIM)),
         ])
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(DIM))
-        .title(Span::styled(format!(" {} ", app.date.format("%A %-d %b")), Style::new().fg(ACCENT).bold()))
+        .title(Span::styled(format!(" {} ", crate::i18n::date(app.date, "%A %-d %b")), Style::new().fg(ACCENT).bold()))
         .title(status.right_aligned())
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
@@ -395,11 +425,11 @@ fn draw_entries(f: &mut Frame, app: &App, area: Rect, tick: usize) {
         let msg = if app.week_hours().is_none() {
             Line::from(vec![
                 Span::styled(SPINNER[tick % SPINNER.len()], Style::new().fg(ACCENT)),
-                Span::styled(" loading hours…", Style::new().fg(DIM)),
+                Span::styled(format!(" {}", t!("ui.loading_hours")), Style::new().fg(DIM)),
             ])
         } else {
             Line::from(vec![
-                Span::styled("nothing logged yet — try ", Style::new().fg(DIM)),
+                Span::styled(format!("{} ", t!("ui.nothing_logged_try")), Style::new().fg(DIM)),
                 Span::styled(example_line(app), Style::new().fg(ACCENT)),
             ])
         };
@@ -470,17 +500,18 @@ fn example_line(app: &App) -> String {
     match app.cache.tags_by_recency().first() {
         Some(t) => {
             let s = &app.cache.tags[*t].summary;
-            format!("{} 1.30 {}", t.to_lowercase(), if s.is_empty() { "what you did" } else { s }).trim().to_string()
+            let what = if s.is_empty() { t!("ui.example_what") } else { s.clone() };
+            format!("{} 1.30 {what}", t.to_lowercase()).trim().to_string()
         }
-        None => "tech 1.30 code review".into(),
+        None => format!("tech 1.30 {}", t!("ui.example_review")),
     }
 }
 
 fn draw_input(f: &mut Frame, app: &App, area: Rect, tick: usize) {
     let (title, color) = if app.editing.is_some() {
-        (" edit entry · esc to cancel ", WARN)
+        (format!(" {} ", t!("ui.edit_entry")), WARN)
     } else {
-        (" log hours ", ACCENT)
+        (format!(" {} ", t!("ui.log_hours")), ACCENT)
     };
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -489,7 +520,7 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect, tick: usize) {
         .padding(Padding::horizontal(1));
     if app.date != app.today {
         block = block.title(
-            Line::from(Span::styled(format!(" on {} ", app.date.format("%a %-d %b")), Style::new().fg(WARN).bold()))
+            Line::from(Span::styled(format!(" {} ", t!("ui.on_day", day = crate::i18n::date(app.date, "%a %-d %b"))), Style::new().fg(WARN).bold()))
                 .right_aligned(),
         );
     }
@@ -531,10 +562,10 @@ pub(crate) fn preview_line(app: &App) -> Line<'static> {
     let dim = Style::new().fg(DIM);
     let Some(p) = app.parsed() else {
         return Line::from(vec![
-            Span::raw("tag hours [note]"),
-            Span::styled("   e.g. ", dim),
+            Span::raw(t!("ui.syntax")),
+            Span::styled(format!("   {} ", t!("ui.eg")), dim),
             Span::styled(example_line(app), Style::new().fg(ACCENT)),
-            Span::styled("   ⇥ completes tags", dim),
+            Span::styled(format!("   ⇥ {}", t!("ui.tab_completes")), dim),
         ]);
     };
     let mut spans: Vec<Span> = vec![];
@@ -580,10 +611,10 @@ pub(crate) fn preview_line(app: &App) -> Line<'static> {
             spans.push(Span::styled(format!("  “{}”", m.summary), dim.add_modifier(Modifier::ITALIC)));
         }
     } else if p.force {
-        spans.push(Span::styled(format!("{} · you'll choose project, service and type", p.tag), Style::new().fg(WARN)));
+        spans.push(Span::styled(t!("preview.force", tag = p.tag), Style::new().fg(WARN)));
     } else if let Some(lk) = app.lookups.get(&p.tag) {
         if lk.fallback {
-            spans.push(Span::styled(format!("no project matches {} — you'll pick one", p.tag), Style::new().fg(WARN)));
+            spans.push(Span::styled(t!("preview.no_match", tag = p.tag), Style::new().fg(WARN)));
         } else if lk.candidates.len() == 1 {
             let c = &lk.candidates[0];
             spans.push(Span::styled(format!("{} ", c.project_number), dim));
@@ -591,14 +622,14 @@ pub(crate) fn preview_line(app: &App) -> Line<'static> {
             if let Some(q) = &p.service {
                 spans.extend(service_hint(app, &p.tag, q));
             }
-            spans.push(Span::styled("  (new tag)", dim));
+            spans.push(Span::styled(format!("  ({})", t!("preview.new_tag")), dim));
         } else {
-            spans.push(Span::styled(format!("{} matches {} projects — you'll pick one", p.tag, lk.candidates.len()), Style::new().fg(WARN)));
+            spans.push(Span::styled(t!("preview.matches", tag = p.tag, count = lk.candidates.len()), Style::new().fg(WARN)));
         }
     } else {
         let hint = match app.configured_number(&p.tag) {
-            Some(n) => format!("{} · project {n} (from config)", p.tag),
-            None => format!("{} · new tag, will search Simplicate", p.tag),
+            Some(n) => t!("preview.from_config", tag = p.tag, number = n),
+            None => t!("preview.will_search", tag = p.tag),
         };
         spans.push(Span::styled(hint, dim));
     }
@@ -608,9 +639,9 @@ pub(crate) fn preview_line(app: &App) -> Line<'static> {
                 format!("  “{}”", crate::jira::describe(title, &p.summary)),
                 Style::new().fg(ACCENT).add_modifier(Modifier::ITALIC),
             ),
-            JiraTitle::Pending(_) => Span::styled("  reading Jira…", dim),
-            JiraTitle::Missing => Span::styled("  not found in Jira", Style::new().fg(WARN)),
-            JiraTitle::Failed(_) => Span::styled("  no Jira title", Style::new().fg(WARN)),
+            JiraTitle::Pending(_) => Span::styled(format!("  {}", t!("preview.jira_reading")), dim),
+            JiraTitle::Missing => Span::styled(format!("  {}", t!("preview.jira_missing")), Style::new().fg(WARN)),
+            JiraTitle::Failed(_) => Span::styled(format!("  {}", t!("preview.jira_failed")), Style::new().fg(WARN)),
         });
     }
     Line::from(spans)
@@ -623,9 +654,9 @@ fn service_hint(app: &App, tag: &str, q: &str) -> Vec<Span<'static>> {
     };
     let found = crate::complete::match_services(&list, q);
     match found.len() {
-        0 => vec![Span::styled(format!(" › ✗ no service matches “{q}”"), Style::new().fg(ERR))],
+        0 => vec![Span::styled(format!(" › ✗ {}", t!("preview.no_service", query = q)), Style::new().fg(ERR))],
         1 => vec![Span::styled(format!(" › {}", found[0].name), Style::new().fg(ACCENT))],
-        n => vec![Span::styled(format!(" › {n} services match “{q}” — you'll pick"), Style::new().fg(WARN))],
+        n => vec![Span::styled(format!(" › {}", t!("preview.services_match", count = n, query = q)), Style::new().fg(WARN))],
     }
 }
 
@@ -655,15 +686,15 @@ fn draw_dropdown(f: &mut Frame, app: &App, input: Rect) {
             .project_id_for_tag(&tag)
             .and_then(|pid| app.memo(&tag).map(|m| m.project.name.clone()).or_else(|| app.open_projects.iter().find(|p| p.id == pid).map(|p| p.name.clone())))
             .unwrap_or_default();
-        format!(" services · {name} ")
+        format!(" {} · {name} ", t!("dropdown.services"))
     } else {
-        " tags & projects ".to_string()
+        format!(" {} ", t!("dropdown.tags"))
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
         .title(Span::styled(title, Style::new().fg(ACCENT)))
-        .title_bottom(Line::from(Span::styled(" ⇥ accept · ↑↓ choose · esc close ", Style::new().fg(DIM))).right_aligned());
+        .title_bottom(Line::from(Span::styled(format!(" {} ", t!("dropdown.keys")), Style::new().fg(DIM))).right_aligned());
     let inner = block.inner(r);
     f.render_widget(block, r);
     let rows: Vec<ListItem> = items
@@ -718,12 +749,26 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, _tick: usize) {
         return;
     }
     let mut spans = vec![];
-    let hints: &[(&str, &str)] = if app.selected.is_some() {
-        &[("⏎", "edit"), ("^E", "edit"), ("^D", "delete"), ("esc", "deselect"), ("F1", "help")]
+    let hints: Vec<(&str, String)> = if app.selected.is_some() {
+        vec![("⏎", t!("footer.edit")), ("^E", t!("footer.edit")), ("^D", t!("footer.delete")), ("esc", t!("footer.deselect")), ("F1", t!("footer.help"))]
     } else {
-        &[("⏎", "log"), ("PgUp/PgDn", "day"), ("^P", "planned"), ("^O", "calendar"), ("F1", "help"), ("esc", "quit")]
+        vec![
+            ("⏎", t!("footer.log")),
+            ("PgUp/PgDn", t!("footer.day")),
+            ("^P", t!("footer.planned")),
+            ("^O", t!("footer.calendar")),
+            ("F1", t!("footer.help")),
+            ("esc", t!("footer.quit")),
+        ]
     };
-    for (k, l) in hints {
+    // too wide (long words in some languages): drop hints from the middle, keeping
+    // the first (what Enter does) and the last two (help, quit)
+    let mut hints = hints;
+    let width = |h: &[(&str, String)]| h.iter().map(|(k, l)| key_hint(k, l).iter().map(|s| s.content.width()).sum::<usize>()).sum::<usize>();
+    while width(&hints) > area.width as usize && hints.len() > 3 {
+        hints.remove(hints.len() - 3);
+    }
+    for (k, l) in &hints {
         spans.extend(key_hint(k, l));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -735,9 +780,9 @@ fn draw_picker(f: &mut Frame, p: &Picker, area: Rect) {
     f.render_widget(Clear, r);
     let title = format!(" {} ", p.title);
     let block = popup_block(&title, ACCENT)
-        .title(Line::from(Span::styled(format!(" choose {} ", p.subtitle), Style::new().fg(DIM))).right_aligned())
+        .title(Line::from(Span::styled(format!(" {} ", t!("picker.choose", kind = p.subtitle)), Style::new().fg(DIM))).right_aligned())
         .title_bottom(
-            Line::from(Span::styled(" ↑↓ move · type to filter · ⏎ choose · esc cancel ", Style::new().fg(DIM))).centered(),
+            Line::from(Span::styled(format!(" {} ", t!("picker.keys")), Style::new().fg(DIM))).centered(),
         );
     let inner = block.inner(r);
     f.render_widget(block, r);
@@ -745,7 +790,7 @@ fn draw_picker(f: &mut Frame, p: &Picker, area: Rect) {
 
     let ftext = p.filter.text();
     let fline = Line::from(vec![
-        Span::styled("filter ❯ ", Style::new().fg(ACCENT)),
+        Span::styled(format!("{} ❯ ", t!("picker.filter")), Style::new().fg(ACCENT)),
         Span::raw(ftext.clone()),
         Span::styled(format!("   {}/{}", p.visible.len(), p.items.len()), Style::new().fg(DIM)),
     ]);
@@ -793,27 +838,27 @@ fn draw_help(f: &mut Frame, area: Rect) {
     };
     let h = |t: &str| Line::from(Span::styled(t.to_string(), Style::new().fg(WARN).bold()));
     let lines = vec![
-        h("logging"),
-        k("tag hours note", "e.g. rensa 7.30 development  ·  note optional"),
-        k("tag! …  / ⌥⏎", "choose project, service and type again"),
-        k("⇥  ↑↓", "complete tag or project (dropdown)"),
-        k("tag/service …", "log on a specific service, e.g. rensa/hosting 1"),
-        k("^P  ^O", "book the day's planning / Outlook meetings"),
-        k("F2", "side panel: booked per project vs. planned"),
-        h("hours"),
+        h(&t!("help.logging")),
+        k(&t!("help.syntax"), &t!("help.syntax_desc")),
+        k("tag! …  / ⌥⏎", &t!("help.force")),
+        k("⇥  ↑↓", &t!("help.complete")),
+        k("tag/service …", &t!("help.service")),
+        k("^P  ^O", &t!("help.planning_calendar")),
+        k("F2  F3", &t!("help.panel_language")),
+        h(&t!("help.hours")),
         k("1  1.30  1:30", "1h · 1h30 · 1h30"),
-        k(".20  20  90m", "20 min · 20 min · 1h30   (1.5 = 1h05)"),
-        h("navigation"),
-        k("PgUp PgDn  ⌥←→", "previous / next day"),
-        k("⌥↑ ⌥↓", "previous / next week"),
-        k("^T", "today"),
-        k("↑ ↓", "select entry"),
-        k("⏎  ^E", "edit selected entry"),
-        k("^D", "delete selected entry"),
-        k("^R", "refresh from Simplicate"),
-        k("esc  ^C", "cancel / quit"),
+        k(".20  20  90m", &t!("help.minutes")),
+        h(&t!("help.navigation")),
+        k("PgUp PgDn  ⌥←→", &t!("help.prev_next_day")),
+        k("⌥↑ ⌥↓", &t!("help.prev_next_week")),
+        k("^T", &t!("help.today")),
+        k("↑ ↓", &t!("help.select")),
+        k("⏎  ^E", &t!("help.edit")),
+        k("^D", &t!("help.delete")),
+        k("^R", &t!("help.refresh")),
+        k("esc  ^C", &t!("help.quit")),
     ];
-    f.render_widget(Paragraph::new(lines).block(popup_block(" help ", ACCENT)), r);
+    f.render_widget(Paragraph::new(lines).block(popup_block(&format!(" {} ", t!("help.title")), ACCENT)), r);
 }
 
 #[cfg(test)]
@@ -929,6 +974,26 @@ mod tests {
         // short terminal: one line per project
         let s = dump(&app, 120, 18);
         assert!(s.contains("by project"), "{s}");
+    }
+
+    #[test]
+    fn every_language_fits_80x24() {
+        use crate::i18n::{self, Lang};
+        for lang in Lang::ALL {
+            i18n::set(lang);
+            let (mut app, _) = app();
+            let s = dump(&app, 80, 24);
+            // the footer's last hint still fits
+            assert!(s.contains(&crate::t!("footer.quit")), "{lang:?}: footer cut off:\n{s}");
+            app.mode = Mode::Help;
+            let s = dump(&app, 80, 24);
+            assert!(s.contains(&crate::t!("help.quit")), "{lang:?}: help cut off:\n{s}");
+            app.mode = Mode::Language(0);
+            let s = dump(&app, 80, 24);
+            assert!(s.contains("Nederlands") && s.contains("Español"), "{lang:?}:\n{s}");
+            let _ = dump(&app, 120, 30);
+        }
+        i18n::set(Lang::En);
     }
 
     #[test]

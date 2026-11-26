@@ -11,6 +11,7 @@ use crate::app::{App, Balance, DAY_TARGET, Level, Mode};
 use crate::hours::fmt_hm;
 use crate::review::Status;
 use crate::runtime::Runtime;
+use crate::t;
 use anyhow::{Result, anyhow};
 use chrono::{Datelike, Duration};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -40,7 +41,7 @@ pub fn run(demo: bool, dry_run: bool) -> Result<()> {
             Ok(Box::new(Shell::new(demo, dry_run)))
         }),
     )
-    .map_err(|e| anyhow!("cannot open the window: {e}"))
+    .map_err(|e| anyhow!("{}", t!("gui.cannot_open", error = e)))
 }
 
 /// The app icon (also used for the Linux menu entry).
@@ -140,6 +141,8 @@ struct Shell {
     stage: Stage,
     demo: bool,
     dry_run: bool,
+    /// the language, choosable on these screens too
+    language: crate::i18n::Choice,
 }
 
 #[derive(Default)]
@@ -151,7 +154,7 @@ struct SetupView {
 
 impl Shell {
     fn new(demo: bool, dry_run: bool) -> Shell {
-        let mut s = Shell { stage: Stage::Failed(String::new()), demo, dry_run };
+        let mut s = Shell { stage: Stage::Failed(String::new()), demo, dry_run, language: crate::i18n::load_choice() };
         s.stage = if !demo && !crate::config::config_path().exists() { Stage::Setup(Box::default()) } else { s.connect() };
         s
     }
@@ -203,7 +206,7 @@ impl eframe::App for Shell {
             && let Stage::Checking(mut v, _) = std::mem::replace(&mut self.stage, Stage::Failed(String::new()))
         {
             self.stage = match result.and_then(|name| {
-                crate::setup::save(&v.form, &crate::config::config_path()).map(|_| name).map_err(|e| format!("cannot write ~/.timesheet: {e:#}"))
+                crate::setup::save(&v.form, &crate::config::config_path()).map(|_| name).map_err(|e| t!("gui.cannot_write_config", error = format!("{e:#}")))
             }) {
                 Ok(_) => self.connect(),
                 Err(e) => {
@@ -230,7 +233,7 @@ impl eframe::App for Shell {
                             let (app, rt) = loaded.start();
                             Stage::Main(Box::new(Gui::new(app, rt)))
                         }
-                        Err(e) => Stage::Failed(format!("Logging in to Simplicate failed: {e:#}")),
+                        Err(e) => Stage::Failed(t!("gui.login_failed", error = format!("{e:#}"))),
                     }
                 }
                 Stage::Setup(mut v) => {
@@ -254,6 +257,18 @@ impl eframe::App for Shell {
             return g.ui(ui, frame);
         }
         let mut next = None;
+        egui::Panel::top("shell_header").show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut choice = self.language;
+                if language_menu(ui, &mut choice) {
+                    self.language = choice;
+                    crate::i18n::set(choice.lang());
+                    if !self.demo && !self.dry_run {
+                        let _ = crate::i18n::save_choice(choice);
+                    }
+                }
+            });
+        });
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
@@ -261,24 +276,24 @@ impl eframe::App for Shell {
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| match &mut self.stage {
                     Stage::Setup(v) => next = setup_view(ui, v),
                     Stage::Login { pending, .. } => {
-                        ui.heading("Log in to Simplicate");
+                        ui.heading(t!("gui.login_heading"));
                         ui.add_space(8.0);
-                        ui.label("Your browser has opened Simplicate's login page. Log in there; this window continues by itself.");
+                        ui.label(t!("gui.login_waiting"));
                         login_link(ui, &pending.url);
-                        if ui.button("Quit").clicked() {
+                        if ui.button(t!("gui.quit")).clicked() {
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     }
                     Stage::Failed(msg) => {
-                        ui.heading("Timesheet can't start");
+                        ui.heading(t!("gui.cannot_start"));
                         ui.add_space(8.0);
-                        ui.colored_label(tone(ui, Tone::Err), format!("Error: {msg}"));
+                        ui.colored_label(tone(ui, Tone::Err), t!("gui.error", message = msg));
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Try again").clicked() {
+                            if ui.button(t!("gui.try_again")).clicked() {
                                 next = Some(Next::Connect);
                             }
-                            if ui.button("Quit").clicked() {
+                            if ui.button(t!("gui.quit")).clicked() {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         });
@@ -286,13 +301,13 @@ impl eframe::App for Shell {
                     Stage::Connecting(_) => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Connecting to Simplicate…");
+                            ui.label(t!("gui.connecting"));
                         });
                     }
                     Stage::Checking(..) => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Checking your name with Simplicate…");
+                            ui.label(t!("gui.checking"));
                         });
                     }
                     Stage::Main(_) => {}
@@ -329,18 +344,36 @@ impl Shell {
     }
 }
 
+/// The language menu: each language in its own name, "System (…)" first.
+/// True when the choice changed.
+fn language_menu(ui: &mut egui::Ui, choice: &mut crate::i18n::Choice) -> bool {
+    let before = *choice;
+    let label = ui.label(t!("lang.title"));
+    egui::ComboBox::from_id_salt("language")
+        .selected_text(crate::app::language_label(*choice))
+        .show_ui(ui, |ui| {
+            for c in crate::app::language_options() {
+                ui.selectable_value(choice, c, crate::app::language_label(c));
+            }
+        })
+        .response
+        .labelled_by(label.id)
+        .on_hover_text("F3");
+    *choice != before
+}
+
 /// The login page's address, to open again or copy (the browser may not have opened).
 fn login_link(ui: &mut egui::Ui, url: &str) {
     ui.add_space(8.0);
-    ui.label("If the browser didn't open, open this link yourself:");
+    ui.label(t!("gui.open_link_yourself"));
     let mut text = url.to_string();
-    let label = ui.label(RichText::new("Login link").weak());
+    let label = ui.label(RichText::new(t!("gui.login_link")).weak());
     ui.add(egui::TextEdit::multiline(&mut text).desired_rows(2).desired_width(f32::INFINITY).interactive(true)).labelled_by(label.id);
     ui.horizontal(|ui| {
-        if ui.button("Open in browser").clicked() {
+        if ui.button(t!("gui.open_in_browser")).clicked() {
             crate::oauth::open_browser(url);
         }
-        if ui.button("Copy link").clicked() {
+        if ui.button(t!("gui.copy_link")).clicked() {
             ui.ctx().copy_text(url.to_string());
         }
     });
@@ -349,37 +382,37 @@ fn login_link(ui: &mut egui::Ui, url: &str) {
 
 /// First run: who you are and how to log in; writes `~/.timesheet`.
 fn setup_view(ui: &mut egui::Ui, v: &mut SetupView) -> Option<Next> {
-    ui.heading("Welcome to Timesheet");
+    ui.heading(t!("gui.welcome"));
     ui.add_space(6.0);
-    ui.label("Timesheet logs your hours in Simplicate. Connect it to your Simplicate account; who you are comes from there. The settings are saved in ~/.timesheet.");
+    ui.label(t!("gui.welcome_text"));
     ui.add_space(12.0);
     if let Some(p) = &v.form.pending {
-        ui.strong("Log in to Simplicate in your browser");
-        ui.label("Your browser has opened Simplicate's login page. Log in there; this window continues by itself.");
+        ui.strong(t!("gui.login_in_browser"));
+        ui.label(t!("gui.login_waiting"));
         let url = p.url.clone();
         login_link(ui, &url);
-        if ui.button("Cancel").clicked() {
+        if ui.button(t!("gui.cancel")).clicked() {
             v.form.pending = None;
-            v.form.error = Some("login cancelled".into());
+            v.form.error = Some(t!("setup.login_cancelled"));
         }
         return None;
     }
-    ui.label("How to connect");
-    ui.radio_value(&mut v.form.use_key, false, "Log in with my Simplicate account in the browser (recommended)");
-    ui.radio_value(&mut v.form.use_key, true, "Use an API key and secret");
+    ui.label(t!("gui.how_to_connect"));
+    ui.radio_value(&mut v.form.use_key, false, t!("gui.use_browser"));
+    ui.radio_value(&mut v.form.use_key, true, t!("gui.use_key"));
     if v.form.use_key {
-        let l = ui.label("API key (with \"MCP usage\" enabled in Simplicate)");
+        let l = ui.label(t!("gui.api_key"));
         ui.add(egui::TextEdit::singleline(&mut v.key).desired_width(f32::INFINITY)).labelled_by(l.id);
-        let l = ui.label("API secret");
+        let l = ui.label(t!("setup.api_secret"));
         ui.add(egui::TextEdit::singleline(&mut v.secret).password(true).desired_width(f32::INFINITY)).labelled_by(l.id);
     }
     if let Some(e) = &v.form.error {
         ui.add_space(6.0);
-        ui.colored_label(tone(ui, Tone::Err), format!("Error: {e}"));
+        ui.colored_label(tone(ui, Tone::Err), t!("gui.error", message = e));
     }
     ui.add_space(12.0);
     let ready = !v.form.use_key || (!v.key.trim().is_empty() && !v.secret.trim().is_empty());
-    let go = ui.add_enabled(ready, egui::Button::new("Continue")).clicked();
+    let go = ui.add_enabled(ready, egui::Button::new(t!("gui.continue"))).clicked();
     if !go {
         return None;
     }
@@ -403,6 +436,8 @@ fn setup_view(ui: &mut egui::Ui, v: &mut SetupView) -> Option<Next> {
 
 impl Gui {
     fn new(app: App, rt: Runtime) -> Gui {
+        let mut app = app;
+        app.in_window = true;
         Gui { app, rt, line: String::new(), synced: String::new(), filter: String::new(), focus_input: true, styled: false, held: false }
     }
 
@@ -538,6 +573,7 @@ impl Gui {
                 Key::D if cmd => Some(ctrl('d')),
                 Key::F1 => Some(key(KeyCode::F(1))),
                 Key::F2 => Some(key(KeyCode::F(2))),
+                Key::F3 => Some(key(KeyCode::F(3))),
                 Key::PageUp if !modal && modifiers.shift => Some(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
                 Key::PageDown if !modal && modifiers.shift => Some(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)),
                 Key::PageUp if !modal => Some(key(KeyCode::PageUp)),
@@ -571,40 +607,45 @@ impl Gui {
             ui.heading("Timesheet");
             match &self.app.employee {
                 Some(e) => ui.label(&e.name),
-                None if self.app.init_error => ui.colored_label(tone(ui, Tone::Err), "offline: press Refresh to retry"),
-                None => ui.label("connecting…"),
+                None if self.app.init_error => ui.colored_label(tone(ui, Tone::Err), t!("gui.offline")),
+                None => ui.label(t!("ui.connecting")),
             };
             if self.app.dry_run {
-                ui.label(RichText::new(" DRY-RUN: nothing is saved ").strong().background_color(tone(ui, Tone::Warn)).color(Color32::BLACK));
+                ui.label(RichText::new(format!(" {} ", t!("gui.dry_run"))).strong().background_color(tone(ui, Tone::Warn)).color(Color32::BLACK));
             }
             ui.separator();
             let date = self.app.date;
-            if ui.button("Previous day").on_hover_text("Page Up").clicked() {
+            if ui.button(t!("gui.previous_day")).on_hover_text("Page Up").clicked() {
                 self.app.set_date(date - Duration::days(1));
             }
-            if ui.button("Today").on_hover_text(shortcut("T")).clicked() {
+            if ui.button(t!("gui.today")).on_hover_text(shortcut("T")).clicked() {
                 self.app.set_date(self.app.today);
             }
-            let next = ui.add_enabled(date < self.app.today, egui::Button::new("Next day")).on_hover_text("Page Down");
+            let next = ui.add_enabled(date < self.app.today, egui::Button::new(t!("gui.next_day"))).on_hover_text("Page Down");
             if next.clicked() {
                 self.app.set_date(date + Duration::days(1));
             }
             ui.separator();
-            if ui.button("Planned…").on_hover_text(format!("Book what's planned for the day ({})", shortcut("P"))).clicked() {
+            if ui.button(t!("gui.planned")).on_hover_text(t!("gui.planned_hint", key = shortcut("P"))).clicked() {
                 self.app.on_key(ctrl('p'));
             }
-            if ui.button("Calendar…").on_hover_text(format!("Book the day's Outlook meetings ({})", shortcut("O"))).clicked() {
+            if ui.button(t!("gui.calendar")).on_hover_text(t!("gui.calendar_hint", key = shortcut("O"))).clicked() {
                 self.app.on_key(ctrl('o'));
             }
-            if ui.button("Refresh").on_hover_text(shortcut("R")).clicked() {
+            if ui.button(t!("gui.refresh")).on_hover_text(shortcut("R")).clicked() {
                 self.app.on_key(ctrl('r'));
             }
-            let panel = if self.app.panel { "Hide week panel" } else { "Show week panel" };
+            let panel = if self.app.panel { t!("gui.hide_panel") } else { t!("gui.show_panel") };
             if ui.button(panel).on_hover_text("F2").clicked() {
                 self.app.panel = !self.app.panel;
             }
-            if ui.button("Help").on_hover_text("F1").clicked() {
+            if ui.button(t!("gui.help")).on_hover_text("F1").clicked() {
                 self.app.mode = Mode::Help;
+            }
+            ui.separator();
+            let mut choice = self.app.language;
+            if language_menu(ui, &mut choice) {
+                self.app.set_language(choice);
             }
         });
         ui.add_space(4.0);
@@ -616,8 +657,8 @@ impl Gui {
         let monday = self.app.monday();
         let total: f64 = self.app.week_hours().map(|w| w.iter().map(|h| h.hours).sum()).unwrap_or(0.0);
         ui.horizontal(|ui| {
-            ui.heading(format!("Week {}", self.app.date.iso_week().week()));
-            ui.label(format!("{} of {} booked", fmt_hm(total), fmt_hm(DAY_TARGET * 5.0)));
+            ui.heading(t!("gui.week", week = self.app.date.iso_week().week()));
+            ui.label(t!("gui.week_booked", booked = fmt_hm(total), target = fmt_hm(DAY_TARGET * 5.0)));
             if self.app.loading_week() {
                 ui.spinner();
             }
@@ -628,9 +669,9 @@ impl Gui {
                 let (work, leave) = self.day_totals(d);
                 let hours = work + leave;
                 let future = d > self.app.today;
-                let label = format!("{}\n{}", d.format("%a %-d"), if hours > 0.0 { fmt_hm(hours) } else { "–".into() });
+                let label = format!("{}\n{}", crate::i18n::date(d, "%a %-d"), if hours > 0.0 { fmt_hm(hours) } else { "–".into() });
                 let resp = col.add_enabled(!future, egui::Button::selectable(d == self.app.date, label).min_size(egui::vec2(col.available_width(), 44.0)));
-                let resp = resp.on_hover_text(format!("{}: {} logged", d.format("%A %-d %B"), fmt_hm(hours)));
+                let resp = resp.on_hover_text(t!("gui.day_logged", day = crate::i18n::date(d, "%A %-d %B"), hours = fmt_hm(hours)));
                 if resp.clicked() {
                     self.app.set_date(d);
                 }
@@ -661,26 +702,26 @@ impl Gui {
         let (work, leave) = self.day_totals(self.app.date);
         let total = work + leave;
         ui.horizontal(|ui| {
-            ui.heading(self.app.date.format("%A %-d %B").to_string());
+            ui.heading(crate::i18n::date(self.app.date, "%A %-d %B"));
             if total >= DAY_TARGET - 0.01 {
-                ui.colored_label(tone(ui, Tone::Ok), format!("{} logged: day complete", fmt_hm(total)));
+                ui.colored_label(tone(ui, Tone::Ok), t!("gui.day_complete", hours = fmt_hm(total)));
             } else {
-                ui.label(format!("{} logged · {} to go", fmt_hm(total), fmt_hm(DAY_TARGET - total)));
+                ui.label(format!("{} · {}", t!("ui.logged", hours = fmt_hm(total)), t!("ui.to_go", hours = fmt_hm(DAY_TARGET - total))));
             }
         });
         let entries: Vec<_> = self.app.day_entries().into_iter().cloned().collect();
         if entries.is_empty() {
             ui.add_space(8.0);
-            ui.label(RichText::new("Nothing logged on this day yet.").weak());
+            ui.label(RichText::new(t!("gui.nothing_logged")).weak());
             return;
         }
         let mut clicked = None;
         egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
             egui::Grid::new("entries").num_columns(5).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
-                ui.strong("Hours");
-                ui.strong("Tag");
-                ui.strong("Project › service › type");
-                ui.strong("Note");
+                ui.strong(t!("gui.col_hours"));
+                ui.strong(t!("gui.col_tag"));
+                ui.strong(t!("gui.col_what"));
+                ui.strong(t!("gui.col_note"));
                 ui.label("");
                 ui.end_row();
                 for (i, h) in entries.iter().enumerate() {
@@ -688,33 +729,33 @@ impl Gui {
                     let (tag, note) = h.tag_and_summary().unwrap_or_default();
                     let what_short = format!("{} {} {}", fmt_hm(h.hours), if tag.is_empty() { h.project_name().to_string() } else { tag.clone() }, note);
                     let hours = ui.add(egui::Button::selectable(selected, fmt_hm(h.hours)));
-                    let hours = hours.on_hover_text(format!("Select the entry {what_short}"));
+                    let hours = hours.on_hover_text(t!("gui.select_entry", entry = what_short));
                     if hours.clicked() {
                         clicked = Some(i);
                     }
                     ui.label(tag);
                     let mut what = format!("{} › {} › {}", h.project_name(), h.service_name(), h.type_label());
                     if h.billable == Some(true) {
-                        what.push_str("  (billable)");
+                        what.push_str(&format!("  ({})", t!("gui.billable")));
                     }
                     if h.is_leave() {
-                        ui.colored_label(tone(ui, Tone::Leave), format!("{what}  (leave)"));
+                        ui.colored_label(tone(ui, Tone::Leave), format!("{what}  ({})", t!("gui.leave")));
                     } else {
                         ui.label(what);
                     }
                     ui.label(if note.is_empty() { h.note.clone() } else { note });
                     ui.horizontal(|ui| {
                         if h.editable() {
-                            if ui.small_button("Edit").on_hover_text(format!("Edit the entry {what_short} ({})", shortcut("E"))).clicked() {
+                            if ui.small_button(t!("gui.edit")).on_hover_text(t!("gui.edit_entry", entry = what_short, key = shortcut("E"))).clicked() {
                                 self.app.selected = Some(i);
                                 self.app.on_key(ctrl('e'));
                             }
-                            if ui.small_button("Delete").on_hover_text(format!("Delete the entry {what_short} ({})", shortcut("D"))).clicked() {
+                            if ui.small_button(t!("gui.delete")).on_hover_text(t!("gui.delete_entry", entry = what_short, key = shortcut("D"))).clicked() {
                                 self.app.selected = Some(i);
                                 self.app.on_key(ctrl('d'));
                             }
                         } else {
-                            ui.label(RichText::new("locked").weak());
+                            ui.label(RichText::new(t!("gui.locked")).weak());
                         }
                     });
                     ui.end_row();
@@ -730,13 +771,13 @@ impl Gui {
 
     fn input(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
-        let label = ui.label(RichText::new("Log hours: tag hours [note]").strong());
+        let label = ui.label(RichText::new(t!("gui.input_label")).strong());
         let mut submit = false;
         let mut alt = false;
         ui.horizontal(|ui| {
             let edit = egui::TextEdit::singleline(&mut self.line)
                 .id(egui::Id::unique("entry_line"))
-                .hint_text("e.g. rensa 1.30 api work")
+                .hint_text(t!("gui.input_hint"))
                 .desired_width(ui.available_width() - 90.0);
             let resp = ui.add(edit).labelled_by(label.id);
             if self.focus_input && matches!(self.app.mode, Mode::Normal) {
@@ -771,7 +812,7 @@ impl Gui {
                 submit = true;
                 self.focus_input = true;
             }
-            if ui.button("Log").on_hover_text("Enter").clicked() {
+            if ui.button(t!("gui.log")).on_hover_text("Enter").clicked() {
                 submit = true;
             }
         });
@@ -784,7 +825,7 @@ impl Gui {
         let dd = self.app.dropdown();
         if !dd.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Suggestions:").weak());
+                ui.label(RichText::new(t!("gui.suggestions")).weak());
                 for (i, c) in dd.iter().enumerate() {
                     let text = plain(&if c.detail.is_empty() { c.label.clone() } else { format!("{} — {}", c.label, c.detail) });
                     if ui.add(egui::Button::selectable(self.app.dd_sel == Some(i), text)).clicked() {
@@ -808,7 +849,7 @@ impl Gui {
             ui.label(RichText::new(preview).weak());
             // stop a booking in progress, or waiting for the planning or calendar
             if (self.app.draft.is_some() && !self.app.inflight.contains("post")) || self.app.want_review.is_some() {
-                cancel = ui.button("Cancel").on_hover_text("Stop what's in progress").clicked();
+                cancel = ui.button(t!("gui.cancel")).on_hover_text(t!("gui.cancel_hint")).clicked();
             }
         });
         if cancel {
@@ -819,14 +860,14 @@ impl Gui {
         // a Jira or Outlook login waiting in the browser: its page, to open again or copy
         if let Some((service, url)) = self.app.login_link.clone() {
             ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Log in to {service} in your browser to continue."));
-                if ui.button(format!("Open {service} login page")).clicked() {
+                ui.label(t!("gui.service_login", service = service));
+                if ui.button(t!("gui.service_open", service = service)).clicked() {
                     crate::oauth::open_browser(&url);
                 }
-                if ui.button(format!("Copy {service} login link")).clicked() {
+                if ui.button(t!("gui.service_copy", service = service)).clicked() {
                     ui.ctx().copy_text(url.clone());
                 }
-                if ui.button("Dismiss").on_hover_text("Hide this; the login keeps waiting").clicked() {
+                if ui.button(t!("gui.dismiss")).on_hover_text(t!("gui.dismiss_hint")).clicked() {
                     self.app.login_link = None;
                 }
             });
@@ -837,13 +878,11 @@ impl Gui {
             && t.at.elapsed().as_secs() < if t.level == Level::Error { 10 } else { 5 }
         {
             let (icon, c) = match t.level {
-                Level::Info => ("", ui.visuals().text_color()),
-                Level::Success => ("Done: ", tone(ui, Tone::Ok)),
-                Level::Error => ("Error: ", tone(ui, Tone::Err)),
+                Level::Info => (String::new(), ui.visuals().text_color()),
+                Level::Success => (format!("{} ", t!("gui.done")), tone(ui, Tone::Ok)),
+                Level::Error => (format!("{} ", t!("gui.error_prefix")), tone(ui, Tone::Err)),
             };
             let text = plain(&t.text);
-            let text = text.split(" (or quit and run").next().unwrap_or(&text);
-            let text = text.split(" — run `timesheet").next().unwrap_or(text).to_string();
             ui.colored_label(c, format!("{icon}{text}"));
         } else {
             ui.label(" ");
@@ -856,25 +895,25 @@ impl Gui {
     fn week_panel(&mut self, ui: &mut egui::Ui) {
         let b = self.app.week_breakdown();
         ui.add_space(4.0);
-        ui.heading(format!("Week {} by project", self.app.date.iso_week().week()));
-        ui.label(RichText::new("Booked against planned in Simplicate").weak());
+        ui.heading(t!("gui.panel_title", week = self.app.date.iso_week().week()));
+        ui.label(RichText::new(t!("gui.panel_sub")).weak());
         ui.add_space(6.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
             if b.rows.is_empty() {
-                ui.label(RichText::new("Nothing booked yet.").weak());
+                ui.label(RichText::new(t!("gui.nothing_booked")).weak());
             }
             for r in &b.rows {
                 ui.label(RichText::new(&r.name).strong());
                 let (status, t) = match (r.balance(), r.planned) {
-                    (Balance::NotPlanned, _) => ("not planned".to_string(), None),
-                    (Balance::OnPlan, _) => ("on plan".to_string(), Some(Tone::Ok)),
-                    (Balance::Under, Some(p)) => (format!("under by {}", fmt_hm(p - r.booked)), Some(Tone::Warn)),
-                    (Balance::Over, Some(p)) => (format!("over by {}", fmt_hm(r.booked - p)), Some(Tone::Err)),
+                    (Balance::NotPlanned, _) => (t!("panel.not_planned"), None),
+                    (Balance::OnPlan, _) => (t!("panel.on_plan"), Some(Tone::Ok)),
+                    (Balance::Under, Some(p)) => (t!("gui.under_by", hours = fmt_hm(p - r.booked)), Some(Tone::Warn)),
+                    (Balance::Over, Some(p)) => (t!("gui.over_by", hours = fmt_hm(r.booked - p)), Some(Tone::Err)),
                     _ => (String::new(), None),
                 };
                 let numbers = match r.planned {
-                    Some(p) => format!("{} of {} planned", fmt_hm(r.booked), fmt_hm(p)),
-                    None => format!("{} booked", fmt_hm(r.booked)),
+                    Some(p) => t!("gui.of_planned", booked = fmt_hm(r.booked), planned = fmt_hm(p)),
+                    None => t!("gui.booked_only", booked = fmt_hm(r.booked)),
                 };
                 ui.horizontal(|ui| {
                     ui.label(numbers);
@@ -894,11 +933,11 @@ impl Gui {
             ui.colored_label(tone(ui, Tone::Leave), format!("{label}: {}", fmt_hm(*h)));
         }
         let target = DAY_TARGET * 5.0;
-        ui.label(RichText::new(format!("Booked: {} of {}", fmt_hm(b.booked), fmt_hm(target))).strong());
+        ui.label(RichText::new(t!("gui.total_booked", booked = fmt_hm(b.booked), target = fmt_hm(target))).strong());
         let planned = match (b.planned, b.planning_failed) {
-            (Some(p), _) => format!("Planned: {}", fmt_hm(p)),
-            (None, true) => "Planned: unavailable".to_string(),
-            (None, false) => "Planned: loading…".to_string(),
+            (Some(p), _) => t!("gui.total_planned", hours = fmt_hm(p)),
+            (None, true) => t!("gui.total_planned", hours = t!("panel.unavailable")),
+            (None, false) => t!("gui.total_planned", hours = "…"),
         };
         ui.label(planned);
     }
@@ -910,22 +949,23 @@ impl Gui {
             Mode::Normal => {}
             Mode::Help => {
                 let r = egui::Modal::new(egui::Id::unique("help")).show(ctx, |ui| {
-                    ui.heading("Keyboard");
-                    let rows = [
-                        ("Enter", "log the entry in the input field"),
-                        ("tag! … / Alt+Enter", "choose project, service and type again"),
-                        ("tag/service …", "log on a specific service, e.g. rensa/hosting 1"),
-                        ("Up / Down, Tab", "pick a suggestion while typing the tag"),
-                        (&shortcut("P"), "book what's planned for the day"),
-                        (&shortcut("O"), "book the day's Outlook meetings"),
-                        ("Page Up / Page Down", "previous / next day"),
-                        ("Shift+Page Up / Down", "previous / next week"),
-                        (&shortcut("T"), "today"),
-                        (&shortcut("E"), "edit the selected entry"),
-                        (&shortcut("D"), "delete the selected entry"),
-                        (&shortcut("R"), "refresh from Simplicate"),
-                        ("F2", "show or hide the week panel"),
-                        ("Tab / Shift+Tab", "move between controls"),
+                    ui.heading(t!("gui.keyboard"));
+                    let rows: Vec<(String, String)> = vec![
+                        ("Enter".into(), t!("gui.help_enter")),
+                        ("tag! … / Alt+Enter".into(), t!("help.force")),
+                        ("tag/service …".into(), t!("help.service")),
+                        (t!("gui.key_updown_tab"), t!("gui.help_suggestion")),
+                        (shortcut("P"), t!("gui.help_planned")),
+                        (shortcut("O"), t!("gui.help_calendar")),
+                        ("Page Up / Page Down".into(), t!("help.prev_next_day")),
+                        ("Shift+Page Up / Down".into(), t!("help.prev_next_week")),
+                        (shortcut("T"), t!("help.today")),
+                        (shortcut("E"), t!("help.edit")),
+                        (shortcut("D"), t!("help.delete")),
+                        (shortcut("R"), t!("help.refresh")),
+                        ("F2".into(), t!("gui.help_panel")),
+                        ("F3".into(), t!("gui.help_language")),
+                        ("Tab / Shift+Tab".into(), t!("gui.help_tab")),
                     ];
                     egui::Grid::new("help_keys").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
                         for (k, d) in rows {
@@ -935,9 +975,9 @@ impl Gui {
                         }
                     });
                     ui.add_space(8.0);
-                    ui.label("Hours: 1 · 1.30 / 1:30 / 1h30 · .20 / 20 / 20m (minutes) · 90m");
+                    ui.label(t!("gui.help_hours"));
                     ui.add_space(8.0);
-                    ui.button("Close").clicked()
+                    ui.button(t!("gui.close")).clicked()
                 });
                 if r.inner || r.should_close() {
                     self.app.mode = Mode::Normal;
@@ -945,13 +985,13 @@ impl Gui {
             }
             Mode::ConfirmDelete(h) => {
                 let r = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ctx, |ui| {
-                    ui.heading("Delete this entry?");
+                    ui.heading(t!("gui.delete_q"));
                     ui.label(format!("{}  {}", fmt_hm(h.hours), h.project_name()));
                     ui.label(RichText::new(&h.note).weak());
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        let del = ui.button(RichText::new("Delete").color(tone(ui, Tone::Err))).clicked();
-                        let keep = ui.button("Keep").clicked();
+                        let del = ui.button(RichText::new(t!("gui.delete")).color(tone(ui, Tone::Err))).clicked();
+                        let keep = ui.button(t!("gui.keep")).clicked();
                         (del, keep)
                     })
                     .inner
@@ -965,10 +1005,10 @@ impl Gui {
             }
             Mode::Ask(a) => {
                 let r = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
-                    ui.heading("Remember?");
+                    ui.heading(t!("ui.remember_q"));
                     ui.label(plain(&a.question()));
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| (ui.button("Yes").clicked(), ui.button("No").clicked())).inner
+                    ui.horizontal(|ui| (ui.button(t!("gui.yes")).clicked(), ui.button(t!("gui.no")).clicked())).inner
                 });
                 let (yes, no) = r.inner;
                 if yes {
@@ -978,6 +1018,27 @@ impl Gui {
                 }
             }
             Mode::Review => self.review_dialog(ctx),
+            Mode::Language(sel) => {
+                let mut chosen = None;
+                let r = egui::Modal::new(egui::Id::unique("language")).show(ctx, |ui| {
+                    ui.heading(t!("lang.title"));
+                    for (i, c) in crate::app::language_options().into_iter().enumerate() {
+                        let on = c == self.app.language;
+                        let resp = ui.add(egui::Button::selectable(on || i == sel, crate::app::language_label(c)).min_size(egui::vec2(260.0, 0.0)));
+                        if resp.clicked() {
+                            chosen = Some(c);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.button(t!("gui.close")).clicked()
+                });
+                if let Some(c) = chosen {
+                    self.app.mode = Mode::Normal;
+                    self.app.set_language(c);
+                } else if r.inner || r.should_close() {
+                    self.app.mode = Mode::Normal;
+                }
+            }
             Mode::Picker(p) => self.picker_dialog(ctx, p),
         }
     }
@@ -995,14 +1056,14 @@ impl Gui {
         let r = egui::Modal::new(egui::Id::unique("review")).show(ctx, |ui| {
             ui.set_width(640.0);
             ui.heading(rv.title().trim());
-            ui.label(RichText::new("Book or skip each one. Nothing is logged until you choose Book.").weak());
+            ui.label(RichText::new(t!("gui.review_intro")).weak());
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 for (i, it) in rv.items.iter().enumerate() {
                     let state = match it.status {
-                        Status::Open => "",
-                        Status::Booked => "Booked: ",
-                        Status::Skipped => "Skipped: ",
+                        Status::Open => String::new(),
+                        Status::Booked => format!("{} ", t!("gui.status_booked")),
+                        Status::Skipped => format!("{} ", t!("gui.status_skipped")),
                     };
                     let text = plain(&format!("{state}{}  {}\n{}", fmt_hm(it.hours), it.label, it.detail));
                     let resp = ui.add(egui::Button::selectable(rv.selected == i, text).min_size(egui::vec2(ui.available_width(), 0.0)));
@@ -1017,16 +1078,16 @@ impl Gui {
             ui.add_space(8.0);
             let open = rv.items.get(rv.selected).is_some_and(|i| i.status == Status::Open);
             ui.horizontal(|ui| {
-                if ui.add_enabled(open, egui::Button::new("Book")).on_hover_text("Enter or Y").clicked() {
+                if ui.add_enabled(open, egui::Button::new(t!("gui.book"))).on_hover_text(t!("gui.book_hint")).clicked() {
                     act = Some(Act::Book);
                 }
-                if ui.add_enabled(open, egui::Button::new("Skip")).on_hover_text("N").clicked() {
+                if ui.add_enabled(open, egui::Button::new(t!("gui.skip"))).on_hover_text("N").clicked() {
                     act = Some(Act::Skip);
                 }
-                if ui.add_enabled(open, egui::Button::new("Edit first")).on_hover_text("E: put it in the input field to change it").clicked() {
+                if ui.add_enabled(open, egui::Button::new(t!("gui.edit_first"))).on_hover_text(t!("gui.edit_first_hint")).clicked() {
                     act = Some(Act::Edit);
                 }
-                if ui.button("Close").on_hover_text("Esc").clicked() {
+                if ui.button(t!("gui.close")).on_hover_text("Esc").clicked() {
                     act = Some(Act::Close);
                 }
             });
@@ -1059,20 +1120,20 @@ impl Gui {
         let r = egui::Modal::new(egui::Id::unique("picker")).show(ctx, |ui| {
             ui.set_width(640.0);
             ui.heading(plain(&p.title));
-            let label = ui.label(format!("Search {}:", p.subtitle));
+            let label = ui.label(t!("gui.search", kind = p.subtitle));
             let resp = ui.add(egui::TextEdit::singleline(&mut self.filter).id(egui::Id::unique("picker_filter")).desired_width(f32::INFINITY)).labelled_by(label.id);
             if !resp.has_focus() && ui.memory(|m| m.focused().is_none()) {
                 resp.request_focus();
             }
-            ui.label(RichText::new(format!("{} of {} shown. Up and Down to move, Enter to choose.", p.visible.len(), p.items.len())).weak());
+            ui.label(RichText::new(t!("gui.shown", shown = p.visible.len(), total = p.items.len())).weak());
             ui.add_space(4.0);
             egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                 for (n, &i) in p.visible.iter().enumerate() {
                     let it = &p.items[i];
                     let mut text = plain(&it.label);
                     match it.badge {
-                        Some(true) => text.push_str("  (billable)"),
-                        Some(false) => text.push_str("  (not billable)"),
+                        Some(true) => text.push_str(&format!("  ({})", t!("gui.billable"))),
+                        Some(false) => text.push_str(&format!("  ({})", t!("gui.not_billable"))),
                         None => {}
                     }
                     if !it.detail.is_empty() {
@@ -1089,10 +1150,10 @@ impl Gui {
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!p.visible.is_empty(), egui::Button::new("Choose")).clicked() {
+                if ui.add_enabled(!p.visible.is_empty(), egui::Button::new(t!("gui.choose"))).clicked() {
                     choose = Some(p.selected);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(t!("gui.cancel")).clicked() {
                     cancel = true;
                 }
             });
@@ -1120,18 +1181,21 @@ impl Gui {
 
 /// The terminal UI's symbols in words, for fonts without them and for screen readers.
 fn plain(text: &str) -> String {
+    let on = t!("gui.arrow_on");
     text.replace("⇥ ", "Tab: ")
         .replace("⇥", "Tab")
-        .replace("● ", "billable: ")
+        .replace("● ", &format!("{}: ", t!("gui.billable")))
         .replace("○ ", "")
-        .replace("✗ ", "Error: ")
+        .replace("✗ ", &format!("{} ", t!("gui.error_prefix")))
         .replace("✓", "")
-        .replace("↻", "(recurring)")
+        .replace("↻", &format!("({})", t!("gui.recurring")))
         .replace("›", ">")
-        .replace(" → ", " on ")
-        .replace("→ ", "on ")
-        .replace("→", "on")
+        .replace(" → ", &format!(" {on} "))
+        .replace("→ ", &format!("{on} "))
+        .replace("→", &on)
         .replace("⏎", "Enter")
+        .replace("↑/↓", &t!("gui.key_updown"))
+        .replace("↑↓", &t!("gui.key_updown"))
 }
 
 /// `Cmd+X` on macOS, `Ctrl+X` elsewhere: in words, as egui's font has no `⌘`
@@ -1248,12 +1312,12 @@ mod tests {
     #[test]
     fn setup_and_error_screens_have_accessible_names() {
         for stage in [Stage::Setup(Box::default()), Stage::Failed("cannot read ~/.timesheet".into())] {
-            let mut h = Harness::builder().with_size(egui::vec2(900.0, 600.0)).build_eframe(|_| Shell { stage, demo: true, dry_run: false });
+            let mut h = Harness::builder().with_size(egui::vec2(900.0, 600.0)).build_eframe(|_| Shell { stage, demo: true, dry_run: false, language: crate::i18n::Choice::Fixed(crate::i18n::Lang::En) });
             settle(&mut h);
             h.check_accessibility();
         }
         // the API key fields appear when chosen
-        let mut h = Harness::builder().with_size(egui::vec2(900.0, 600.0)).build_eframe(|_| Shell { stage: Stage::Setup(Box::default()), demo: true, dry_run: false });
+        let mut h = Harness::builder().with_size(egui::vec2(900.0, 600.0)).build_eframe(|_| Shell { stage: Stage::Setup(Box::default()), demo: true, dry_run: false, language: crate::i18n::Choice::Fixed(crate::i18n::Lang::En) });
         settle(&mut h);
         h.get_by_label("Use an API key and secret").click();
         settle(&mut h);
@@ -1305,6 +1369,51 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(checked, 4);
         }
+    }
+
+    #[test]
+    fn every_language_draws_and_is_accessible() {
+        use crate::i18n::{self, Lang};
+        for lang in Lang::ALL {
+            i18n::set(lang);
+            let mut h = harness();
+            h.check_accessibility();
+            h.get_by_label(&t!("gui.help")).click();
+            settle(&mut h);
+            h.check_accessibility();
+            h.get_by_label(&t!("gui.close")).click();
+            settle(&mut h);
+            h.get_by_label(&t!("gui.planned")).click();
+            wait(&mut h, "planning review", |g| matches!(g.app.mode, Mode::Review));
+            h.check_accessibility();
+            h.get_by_label(&t!("gui.close")).click();
+            wait(&mut h, "review closed", |g| matches!(g.app.mode, Mode::Normal));
+            h.state_mut().app.open_language();
+            settle(&mut h);
+            h.check_accessibility();
+            for stage in [Stage::Setup(Box::default()), Stage::Failed("x".into())] {
+                let mut s = Harness::builder()
+                    .with_size(egui::vec2(900.0, 600.0))
+                    .build_eframe(|_| Shell { stage, demo: true, dry_run: false, language: crate::i18n::Choice::Fixed(lang) });
+                settle(&mut s);
+                s.check_accessibility();
+            }
+        }
+        i18n::set(Lang::En);
+    }
+
+    #[test]
+    fn language_menu_switches_the_window() {
+        let mut h = harness();
+        h.get_by_label("Language").click();
+        settle(&mut h);
+        h.get_by_label("Deutsch").click();
+        settle(&mut h);
+        assert_eq!(h.state().app.language, crate::i18n::Choice::Fixed(crate::i18n::Lang::De));
+        assert_eq!(crate::i18n::current(), crate::i18n::Lang::De);
+        // the window is German now
+        h.get_by_label(&t!("gui.today"));
+        crate::i18n::set(crate::i18n::Lang::En);
     }
 
     #[test]
