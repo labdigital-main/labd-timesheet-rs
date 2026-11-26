@@ -1,5 +1,11 @@
 # timesheet
 
+## 1.0.0
+
+### Major Changes
+
+- 1e3bda5: Timesheet 1.0: the window and the terminal UI now speak English, Dutch, German, French and Spanish. By default they follow the system's language (falling back to English); the Language menu in the window (or F3, in both) switches language and remembers the choice. Together with the window, the macOS installer, booking from the planning and the Outlook calendar, and the week panel, this is the first stable release.
+
 ## 0.8.0
 
 ### Minor Changes
