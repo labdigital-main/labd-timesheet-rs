@@ -18,6 +18,8 @@ pub enum Job {
     OpenProjects { date: NaiveDate },
     /// what's planned for the user on a day
     Planning { employee_id: String, date: NaiveDate },
+    /// what's planned for the user in the week from `monday` (side panel)
+    PlannedWeek { employee_id: String, monday: NaiveDate },
     /// replace the worker's copy of the config (after adding a tag)
     SetConfig(Box<Config>),
 }
@@ -32,6 +34,7 @@ pub enum JobKind {
     Delete,
     OpenProjects,
     Planning,
+    PlannedWeek,
     SetConfig,
 }
 
@@ -46,6 +49,7 @@ impl Job {
             Job::Delete { .. } => JobKind::Delete,
             Job::OpenProjects { .. } => JobKind::OpenProjects,
             Job::Planning { .. } => JobKind::Planning,
+            Job::PlannedWeek { .. } => JobKind::PlannedWeek,
             Job::SetConfig(_) => JobKind::SetConfig,
         }
     }
@@ -59,6 +63,7 @@ pub enum Event {
     Services { project_id: String, services: Vec<Service> },
     OpenProjects { projects: Vec<Project> },
     Planning { date: NaiveDate, planned: Vec<Planned> },
+    PlannedWeek { monday: NaiveDate, planned: Vec<Planned> },
     Noop,
     Posted { replaced: Option<Result<(), String>> },
     Deleted { id: String },
@@ -112,7 +117,12 @@ pub fn run(b: &mut dyn Backend, cfg: &Config, job: Job) -> anyhow::Result<Event>
         }
         Job::SetConfig(_) => Event::Noop,
         Job::OpenProjects { date } => Event::OpenProjects { projects: resolve::open_projects(b, date)? },
-        Job::Planning { employee_id, date } => Event::Planning { date, planned: b.planning(&employee_id, date)? },
+        Job::Planning { employee_id, date } => {
+            Event::Planning { date, planned: b.planning(&employee_id, date, date + chrono::Duration::days(1))? }
+        }
+        Job::PlannedWeek { employee_id, monday } => {
+            Event::PlannedWeek { monday, planned: b.planning(&employee_id, monday, monday + chrono::Duration::days(7))? }
+        }
         Job::Delete { id } => {
             b.delete_hours(&id)?;
             Event::Deleted { id }
