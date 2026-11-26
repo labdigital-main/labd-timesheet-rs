@@ -90,13 +90,17 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          # fully static (musl): runs on every Ubuntu release, any glibc
-          - target: x86_64-unknown-linux-musl
+          # glibc, linked by zig against glibc 2.31: runs on Ubuntu 20.04 and newer.
+          # Only libc/libm/libdl/libpthread are linked; the window loads X11/Wayland,
+          # GPU drivers etc. at runtime, so the same binary works without a desktop.
+          - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             zig: true
-          - target: aarch64-unknown-linux-musl
+            glibc: "2.31"
+          - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04
             zig: true
+            glibc: "2.31"
           # macOS binaries only link the system libraries every macOS has
           - target: aarch64-apple-darwin
             os: macos-26
@@ -139,7 +143,8 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.zig }}" = "true" ]; then
-            cargo zigbuild --locked --release --target ${{ matrix.target }}
+            # `<target>.<glibc>`: link against that glibc version (output lands in target/<target>)
+            cargo zigbuild --locked --release --target "${{ matrix.target }}.${{ matrix.glibc }}"
           else
             cargo build --locked --release --target ${{ matrix.target }}
           fi
@@ -149,12 +154,24 @@ jobs:
           bin=target/${{ matrix.target }}/release/timesheet
           file "$bin"
           case "${{ matrix.target }}" in
-            *linux-musl) file "$bin" | grep -Eq 'static(ally|-pie) linked' ;;
+            *linux-gnu)
+              # only the core glibc libraries, and nothing newer than the chosen glibc
+              needed=$(readelf -d "$bin" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
+              echo "needed: $needed"
+              for lib in $needed; do
+                case "$lib" in libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|libgcc_s.so.1|ld-linux*) ;;
+                  *) echo "unexpected library: $lib"; exit 1 ;;
+                esac
+              done
+              newest=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+              echo "newest glibc symbol: $newest"
+              [ "$(printf '%s\n%s\n' "$newest" "${{ matrix.glibc }}" | sort -V | tail -1)" = "${{ matrix.glibc }}" ]
+              ;;
             *apple-darwin) otool -L "$bin" ;;
           esac
           # run it where the runner's architecture allows
           case "${{ matrix.target }}" in
-            x86_64-unknown-linux-musl|aarch64-apple-darwin) "$bin" --version | grep -q "$VERSION" ;;
+            x86_64-unknown-linux-gnu|aarch64-apple-darwin) "$bin" --version | grep -q "$VERSION" ;;
           esac
       - name: Package
         shell: bash

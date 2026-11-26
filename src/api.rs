@@ -303,15 +303,33 @@ impl HttpBackend {
     /// the TUI starts; `notice` gets the login URL to show in case the browser
     /// doesn't open.
     pub fn authenticate(&self, notice: &dyn Fn(&str)) -> Result<()> {
-        let Some(cell) = &self.session else { return Ok(()) };
-        let mut s = cell.borrow_mut();
-        if s.ensure_fresh(&self.http, &self.session_path)? == crate::oauth::Fresh::Ready {
+        if !self.needs_login()? {
             return Ok(());
         }
-        let origin = s.origin.clone();
-        let pending = crate::oauth::start_login(&self.http, &origin, Some(&s), crate::oauth::SIMPLICATE)?;
+        let pending = self.start_login()?;
         notice(&pending.url);
-        *s = pending.wait()?;
+        self.finish_login(pending.wait()?)
+    }
+
+    /// With `auth=oauth`: no usable login (after trying a refresh).
+    pub fn needs_login(&self) -> Result<bool> {
+        let Some(cell) = &self.session else { return Ok(false) };
+        let mut s = cell.borrow_mut();
+        Ok(s.ensure_fresh(&self.http, &self.session_path)? != crate::oauth::Fresh::Ready)
+    }
+
+    /// Start the browser login (doesn't wait for it).
+    pub fn start_login(&self) -> Result<crate::oauth::Pending> {
+        let Some(cell) = &self.session else { return Err(anyhow!("this config doesn't use the browser login")) };
+        let s = cell.borrow();
+        crate::oauth::start_login(&self.http, &s.origin.clone(), Some(&s), crate::oauth::SIMPLICATE)
+    }
+
+    /// Keep the login a browser login produced.
+    pub fn finish_login(&self, session: crate::oauth::Session) -> Result<()> {
+        let Some(cell) = &self.session else { return Ok(()) };
+        let mut s = cell.borrow_mut();
+        *s = session;
         s.save(&self.session_path)
     }
 

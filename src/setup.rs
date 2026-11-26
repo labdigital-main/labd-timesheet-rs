@@ -213,7 +213,7 @@ fn copy_to_clipboard(text: &str) -> Option<&'static str> {
 
 /// A usable stored login (refreshed if needed) -> `true`; else start the
 /// browser login (`form.pending`) -> `false`. Never blocks on the browser.
-fn ensure_login(form: &mut Form) -> Result<bool> {
+pub(crate) fn ensure_login(form: &mut Form) -> Result<bool> {
     let http = crate::api::http_client()?;
     let origin = oauth::origin(DEFAULT_URL)?;
     let path = oauth::Session::path();
@@ -252,7 +252,7 @@ fn cfg_from(form: &Form) -> Config {
 }
 
 /// Verify the credentials; returns the employee name as Simplicate knows it.
-fn check(form: &Form) -> Result<String, String> {
+pub(crate) fn check(form: &Form) -> Result<String, String> {
     let cfg = cfg_from(form);
     let mut b = HttpBackend::new(cfg.clone(), true).map_err(|e| e.to_string())?;
     match b.employee(&cfg.user) {
@@ -270,7 +270,7 @@ fn check(form: &Form) -> Result<String, String> {
     }
 }
 
-fn save(form: &Form, path: &Path, verified_name: Option<&str>) -> Result<Config> {
+pub(crate) fn save(form: &Form, path: &Path, verified_name: Option<&str>) -> Result<Config> {
     let mut cfg = cfg_from(form);
     if let Some(n) = verified_name {
         cfg.user = n.to_string();

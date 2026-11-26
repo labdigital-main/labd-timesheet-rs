@@ -3,7 +3,13 @@ name = "timesheet"
 version = "0.6.0"
 edition = "2024"
 
+[features]
+default = ["gui"]
+# the desktop window (the default UI); `--no-default-features` for a terminal-only build
+gui = ["dep:eframe", "dep:zbus"]
+
 [dependencies]
+eframe = { version = "0.37.0", optional = true }
 anyhow = "1.0.104"
 chrono = { version = "0.4.45", features = ["serde"] }
 crossterm = "0.28"
@@ -19,6 +25,15 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 unicode-width = "=0.2.0"
+
+# the desktop's light/dark setting (XDG portal): winit doesn't report it on X11
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19.0", default-features = false, features = ["blocking-api", "async-io"], optional = true }
+
+[dev-dependencies]
+egui_kittest = { version = "0.37.0", features = ["eframe"] }
+# load the Wayland/X11 libraries at runtime (as the `gui` build does): no -dev packages needed
+eframe = { version = "0.37.0", default-features = false, features = ["wayland", "x11", "wgpu"] }
 
 [profile.release]
 opt-level = 3
