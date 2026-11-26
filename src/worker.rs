@@ -1,6 +1,6 @@
 //! Background thread that talks to Simplicate so the UI never blocks.
 
-use crate::api::{Backend, Employee, Hour, Project, Service};
+use crate::api::{Backend, Employee, Hour, Planned, Project, Service};
 use crate::config::Config;
 use crate::resolve::{self, ProjectLookup};
 use chrono::NaiveDate;
@@ -16,6 +16,8 @@ pub enum Job {
     Post { body: Value, replace: Option<String> },
     Delete { id: String },
     OpenProjects { date: NaiveDate },
+    /// what's planned for the user on a day
+    Planning { employee_id: String, date: NaiveDate },
     /// replace the worker's copy of the config (after adding a tag)
     SetConfig(Box<Config>),
 }
@@ -29,6 +31,7 @@ pub enum JobKind {
     Post,
     Delete,
     OpenProjects,
+    Planning,
     SetConfig,
 }
 
@@ -42,6 +45,7 @@ impl Job {
             Job::Post { .. } => JobKind::Post,
             Job::Delete { .. } => JobKind::Delete,
             Job::OpenProjects { .. } => JobKind::OpenProjects,
+            Job::Planning { .. } => JobKind::Planning,
             Job::SetConfig(_) => JobKind::SetConfig,
         }
     }
@@ -54,6 +58,7 @@ pub enum Event {
     Lookup { tag: String, result: ProjectLookup },
     Services { project_id: String, services: Vec<Service> },
     OpenProjects { projects: Vec<Project> },
+    Planning { date: NaiveDate, planned: Vec<Planned> },
     Noop,
     Posted { replaced: Option<Result<(), String>> },
     Deleted { id: String },
@@ -107,6 +112,7 @@ pub fn run(b: &mut dyn Backend, cfg: &Config, job: Job) -> anyhow::Result<Event>
         }
         Job::SetConfig(_) => Event::Noop,
         Job::OpenProjects { date } => Event::OpenProjects { projects: resolve::open_projects(b, date)? },
+        Job::Planning { employee_id, date } => Event::Planning { date, planned: b.planning(&employee_id, date)? },
         Job::Delete { id } => {
             b.delete_hours(&id)?;
             Event::Deleted { id }

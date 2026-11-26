@@ -3,7 +3,9 @@
 //! The app never performs IO itself: it pushes `Job`s to `outbox` and reacts
 //! to `Event`s, which keeps it fully testable without a terminal or network.
 
-use crate::api::{Employee, Hour, Named, Project, Service, ServiceHourType, hours_payload};
+use crate::api::{Employee, Hour, Named, Planned, Project, Service, ServiceHourType, hours_payload};
+use crate::calendar::{self, CalEvent};
+use crate::review::{Ask, Review};
 use crate::cache::{Cache, Stats, TagMemo};
 use crate::config::Config;
 use crate::hours::{fmt_hm, parse_hours};
@@ -175,6 +177,10 @@ pub struct Draft {
     pub ticket: Option<String>,
     /// note as typed (without the remembered one), combined with the ticket title
     pub typed: String,
+    /// index of the review suggestion this draft books
+    pub suggestion: Option<usize>,
+    /// a meeting booked on a project the user chose: ask to remember it
+    pub ask_remember: bool,
 }
 
 /// What we know about a Jira ticket's title.
@@ -196,6 +202,9 @@ pub enum Mode {
     Picker(Picker),
     ConfirmDelete(Hour),
     Help,
+    /// suggestions from the planning or the calendar ([`App::review`])
+    Review,
+    Ask(Ask),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -249,6 +258,20 @@ pub struct App {
     pub jira: HashMap<String, JiraTitle>,
     /// ticket keys to look up (sent to the Jira thread)
     pub jira_outbox: Vec<String>,
+    /// planned assignments per day (Simplicate's capacity planner)
+    pub planned: HashMap<NaiveDate, Vec<Planned>>,
+    /// Outlook meetings per day
+    pub meetings: HashMap<NaiveDate, Vec<CalEvent>>,
+    /// the Outlook calendar is available
+    pub cal_enabled: bool,
+    /// days to read from the calendar (sent to the calendar thread)
+    pub cal_outbox: Vec<NaiveDate>,
+    /// decisions about meetings, kept between runs
+    pub cal_memory: calendar::Memory,
+    /// the open review of planned work or meetings
+    pub review: Option<Review>,
+    /// a review asked for, opened once its data is in
+    pub want_review: Option<(crate::review::Source, NaiveDate)>,
     pub dry_run: bool,
     pub quit: bool,
 }
@@ -262,6 +285,7 @@ fn job_key(job: &Job) -> String {
         Job::Post { .. } => "post".into(),
         Job::Delete { id } => format!("delete:{id}"),
         Job::OpenProjects { .. } => "open_projects".into(),
+        Job::Planning { date, .. } => format!("planning:{date}"),
         Job::SetConfig(_) => "config".into(),
     }
 }
@@ -297,6 +321,13 @@ impl App {
             jira_enabled: false,
             jira: HashMap::new(),
             jira_outbox: Vec::new(),
+            planned: HashMap::new(),
+            meetings: HashMap::new(),
+            cal_enabled: false,
+            cal_outbox: Vec::new(),
+            cal_memory: calendar::Memory::default(),
+            review: None,
+            want_review: None,
             dry_run: false,
             quit: false,
         };
@@ -304,7 +335,7 @@ impl App {
         app
     }
 
-    fn send(&mut self, job: Job) {
+    pub(crate) fn send(&mut self, job: Job) {
         // config updates are never de-duplicated
         if matches!(job, Job::SetConfig(_)) || self.inflight.insert(job_key(&job)) {
             self.outbox.push(job);
@@ -326,8 +357,13 @@ impl App {
     }
 
     pub fn day_entries(&self) -> Vec<&Hour> {
-        self.week_hours()
-            .map(|w| w.iter().filter(|h| h.date() == Some(self.date)).collect())
+        self.day_entries_on(self.date)
+    }
+
+    pub fn day_entries_on(&self, date: NaiveDate) -> Vec<&Hour> {
+        self.weeks
+            .get(&monday_of(date))
+            .map(|w| w.iter().filter(|h| h.date() == Some(date)).collect())
             .unwrap_or_default()
     }
 
@@ -405,6 +441,12 @@ impl App {
                 self.inflight.remove(&format!("week:{monday}"));
                 self.weeks.insert(monday, hours);
                 self.clamp_selection();
+                self.try_open_review();
+            }
+            Event::Planning { date, planned } => {
+                self.inflight.remove(&format!("planning:{date}"));
+                self.planned.insert(date, planned);
+                self.try_open_review();
             }
             Event::Lookup { tag, result } => {
                 self.inflight.remove(&format!("lookup:{tag}"));
@@ -450,6 +492,12 @@ impl App {
                     // jump to the day we logged on and refresh it
                     self.date = d.date;
                     self.selected = None;
+                    // keys typed while a suggestion was posting must not book the
+                    // next one or answer a question the user hasn't seen
+                    if d.suggestion.is_some() {
+                        self.typeahead.clear();
+                    }
+                    self.review_posted(&d);
                 }
                 self.load_week(true);
                 for k in std::mem::take(&mut self.typeahead) {
@@ -472,6 +520,11 @@ impl App {
                     }
                     JobKind::Week => self.toast(Level::Error, format!("loading hours failed: {error}")),
                     JobKind::OpenProjects | JobKind::SetConfig => {} // only used for completion
+                    JobKind::Planning => {
+                        self.want_review = None;
+                        self.busy = None;
+                        self.toast(Level::Error, format!("reading your planning failed: {error}"));
+                    }
                     JobKind::Delete => {
                         self.busy = None;
                         self.toast(Level::Error, format!("delete failed: {error}"));
@@ -494,6 +547,7 @@ impl App {
                             } else {
                                 self.toast(Level::Error, format!("lookup failed: {error}"));
                             }
+                            self.back_to_review();
                         }
                     }
                 }
@@ -623,14 +677,19 @@ impl App {
 
     fn remember(&mut self, d: &Draft) {
         let (Some(project), Some(service), Some(ht)) = (&d.project, &d.service, &d.hourtype) else { return };
+        // a planned project without a tag or number: nothing worth remembering
+        if d.tag.is_empty() || d.tag == "PLANNED" {
+            return;
+        }
         let old_summary = self.cache.tags.get(&d.tag).map(|m| m.summary.clone()).unwrap_or_default();
         let memo = TagMemo {
             project: project.clone(),
             service: Some(Named { id: service.id.clone(), name: service.name.clone() }),
             hourtype: Some(ht.hourstype.clone()),
             billable: ht.billable,
-            // a ticket's note belongs to that ticket, not to its prefix
-            summary: if d.summary.is_empty() || d.ticket.is_some() { old_summary } else { d.summary.clone() },
+            // a ticket's note belongs to that ticket; a meeting's subject or an
+            // assignment name isn't what the user writes for the tag either
+            summary: if d.summary.is_empty() || d.ticket.is_some() || d.suggestion.is_some() { old_summary } else { d.summary.clone() },
             used: chrono::Utc::now().timestamp(),
         };
         self.cache.tags.insert(d.tag.clone(), memo);
@@ -678,6 +737,8 @@ impl App {
             service_query: p.service.clone(),
             ticket: p.ticket.clone(),
             typed: p.summary.clone(),
+            suggestion: None,
+            ask_remember: false,
         };
         if self.jira_enabled
             && let Some(key) = &p.ticket
@@ -708,15 +769,37 @@ impl App {
         if !why.is_empty() {
             self.toast(Level::Info, format!("{why}{note}"));
         }
+        self.back_to_review();
     }
 
     /// Drive the draft forward as far as possible without asking.
     pub fn advance(&mut self) {
+        // a question is open: its answer continues the draft
+        if matches!(self.mode, Mode::Picker(_)) {
+            return;
+        }
         loop {
             let Some(d) = self.draft.clone() else { return };
             let memo = self.cache.tags.get(&d.tag).cloned();
 
             // 1. project
+            if d.project.is_none() && d.tag.is_empty() {
+                // a meeting without a tag: choose from all open projects
+                if self.open_projects.is_empty() {
+                    self.cancel_draft("the list of projects is still loading — try again in a moment");
+                    return;
+                }
+                let mut projects = self.open_projects.clone();
+                let rank = |p: &Project| self.stats.recent_projects.iter().position(|r| *r == p.id).unwrap_or(usize::MAX);
+                projects.sort_by_key(|p| (rank(p), p.project_number.clone()));
+                let items = projects
+                    .iter()
+                    .map(|p| PickItem { label: format!("{}  {}", p.project_number, p.name), detail: p.org().to_string(), badge: None })
+                    .collect();
+                let title = format!("Project for “{}” — type to search", d.summary);
+                self.open_picker(Picker::new(title, "project".into(), items, PickData::Projects(projects), None));
+                return;
+            }
             if d.project.is_none() {
                 if !d.force && let Some(m) = self.memo(&d.tag) {
                     let project = m.project.clone();
@@ -923,6 +1006,15 @@ impl App {
         match p.data {
             PickData::Projects(v) => {
                 d.project = v.get(idx).cloned();
+                // a meeting booked on a chosen project: book it under that project's tag
+                if d.tag.is_empty()
+                    && let Some(p) = v.get(idx).cloned()
+                {
+                    let tag = self.tag_for_project(&p);
+                    let d = self.draft.as_mut().unwrap();
+                    d.tag = tag;
+                }
+                let Some(d) = self.draft.as_mut() else { return };
                 // the tag matched several projects or none: remember the choice in ~/.timesheet
                 let tag = d.tag.clone();
                 if let Some(project) = v.get(idx).cloned() {
@@ -1071,6 +1163,8 @@ impl App {
         } else {
             self.lookups.clear();
             self.services.clear();
+            self.planned.clear();
+            self.meetings.clear();
             self.send(Job::OpenProjects { date: self.today });
             self.weeks.retain(|k, _| *k == monday_of(self.date));
             self.load_week(true);
@@ -1141,6 +1235,20 @@ impl App {
                         p.refilter();
                     }
                     _ => {}
+                }
+                return;
+            }
+            // plain keys only: ^Y or ^N must not book or answer
+            Mode::Review => {
+                if !ctrl && !alt {
+                    self.on_key_review(key.code);
+                }
+                return;
+            }
+            Mode::Ask(a) => {
+                if !ctrl && !alt {
+                    let a = a.clone();
+                    self.on_key_ask(a, key.code);
                 }
                 return;
             }
@@ -1223,6 +1331,8 @@ impl App {
             KeyCode::Esc => {
                 if self.draft.is_some() {
                     self.cancel_draft("cancelled");
+                } else if self.want_review.take().is_some() {
+                    self.busy = None;
                 } else if self.editing.is_some() {
                     self.editing = None;
                     self.input.clear();
@@ -1246,6 +1356,8 @@ impl App {
             KeyCode::Char('e') if ctrl => self.start_edit(),
             KeyCode::Char('d') if ctrl => self.ask_delete(),
             KeyCode::Char('r') if ctrl => self.refresh(),
+            KeyCode::Char('p') if ctrl => self.start_review(crate::review::Source::Planning),
+            KeyCode::Char('o') if ctrl => self.start_review(crate::review::Source::Calendar),
             KeyCode::Char('w') if ctrl => self.input.delete_word(),
             KeyCode::Char('u') if ctrl => self.input.kill_line(),
             KeyCode::Char('a') if ctrl => self.input.home(),
@@ -1739,6 +1851,7 @@ mod tests {
             fn hours(&mut self, e: &str, f: NaiveDate, t: NaiveDate) -> anyhow::Result<Vec<Hour>> { self.0.hours(e, f, t) }
             fn post_hours(&mut self, _: &serde_json::Value) -> anyhow::Result<serde_json::Value> { anyhow::bail!("HTTP 400") }
             fn delete_hours(&mut self, id: &str) -> anyhow::Result<()> { self.0.delete_hours(id) }
+            fn planning(&mut self, e: &str, d: NaiveDate) -> anyhow::Result<Vec<Planned>> { self.0.planning(e, d) }
         }
         let mut b = FakeBackend::demo();
         b.delay = None;
@@ -1866,6 +1979,180 @@ mod tests {
         h.key(KeyCode::Enter);
         assert_eq!(h.backend.posted[2]["projectservice_id"], "service:rensa-dev");
         assert_eq!(h.backend.posted[2]["note"], "[RENSA-43] fix");
+    }
+
+    fn ctrl(h: &mut Harness, c: char) {
+        h.app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        h.pump();
+        // the calendar thread, faked
+        for day in h.app.cal_outbox.drain(..).collect::<Vec<_>>() {
+            h.app.on_calendar(calendar::Event::Events { day, result: Ok(calendar::demo_events(day)) });
+            h.pump();
+        }
+    }
+
+    fn review(h: &Harness) -> &Review {
+        h.app.review.as_ref().expect("review open")
+    }
+
+    #[test]
+    fn books_what_is_planned() {
+        let mut h = Harness::new();
+        ctrl(&mut h, 'p');
+        assert!(matches!(h.app.mode, Mode::Review));
+        let items = &review(&h).items;
+        assert_eq!(items.len(), 2);
+        // 6:00 planned on Rensa development, 2:00 already logged today
+        assert_eq!((items[0].hours, items[0].tag.as_deref()), (4.0, Some("RENSA")));
+        assert!(items[0].detail.contains("planned 6:00, 2:00 logged"), "{}", items[0].detail);
+        h.key(KeyCode::Enter);
+        let body = &h.backend.posted[0];
+        assert_eq!((body["project_id"].as_str(), body["projectservice_id"].as_str()), (Some("project:rensa"), Some("service:rensa-dev")));
+        assert_eq!((body["hours"].as_f64(), body["note"].as_str()), (Some(4.0), Some("[RENSA] Sprint work")));
+        // on to the next one; skipping it closes the review
+        assert!(matches!(h.app.mode, Mode::Review));
+        assert_eq!(review(&h).selected, 1);
+        h.key(KeyCode::Char('n'));
+        assert!(h.app.review.is_none() && matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.backend.posted.len(), 1);
+        // all planned work is now logged or skipped (skips aren't remembered for planning)
+        ctrl(&mut h, 'p');
+        assert_eq!(review(&h).items.len(), 1, "only the skipped one is offered again");
+        h.key(KeyCode::Esc);
+        assert!(h.app.review.is_none());
+    }
+
+    #[test]
+    fn edit_puts_a_suggestion_in_the_input() {
+        let mut h = Harness::new();
+        ctrl(&mut h, 'p');
+        h.key(KeyCode::Char('e'));
+        assert!(h.app.review.is_none());
+        assert_eq!(h.app.input.text(), "rensa 4:00 Sprint work");
+    }
+
+    #[test]
+    fn books_meetings_from_the_calendar() {
+        let mut h = Harness::new();
+        h.app.cal_enabled = true;
+        ctrl(&mut h, 'o');
+        let items = review(&h).items.clone();
+        assert_eq!(items.len(), 3);
+        // a known tag in the subject
+        assert_eq!((items[0].tag.as_deref(), items[0].hours), (Some("ACME"), 0.25));
+        assert!(items[1].tag.is_none() && items[2].tag.is_none());
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[0]["note"], "[ACME] Acme standup");
+        assert_eq!(h.backend.posted[0]["project_id"], "project:acme2");
+
+        // no tag: choose a project, then asked to remember it for the series
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Picker(_)));
+        h.typ("internal");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[1]["note"], "[103-123] Weekly team sync");
+        assert_eq!(h.backend.posted[1]["hours"], 1.0);
+        let Mode::Ask(Ask::Remember { key, tag, recurring, .. }) = h.app.mode.clone() else { panic!("{:?}", h.app.mode) };
+        assert_eq!((key.as_str(), tag.as_str(), recurring), ("series:sync", "103-123", true));
+        h.key(KeyCode::Char('y'));
+        assert_eq!(h.app.cal_memory.remember["series:sync"], "103-123");
+
+        // declining a one-off meeting asks nothing more and ends the review
+        assert!(matches!(h.app.mode, Mode::Review));
+        h.key(KeyCode::Char('n'));
+        assert!(h.app.review.is_none());
+        assert_eq!(h.app.cal_memory.done.len(), 3, "booked and declined meetings aren't offered again");
+        ctrl(&mut h, 'o');
+        assert!(h.app.review.is_none());
+        assert!(h.app.toast.as_ref().unwrap().text.contains("3 already booked or skipped"));
+
+        // the next day the series goes straight to the remembered project
+        h.app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        h.pump();
+        ctrl(&mut h, 'o');
+        let sync = review(&h).items.iter().find(|i| i.note == "Weekly team sync").unwrap().clone();
+        assert_eq!(sync.tag.as_deref(), Some("103-123"));
+        assert!(sync.detail.contains("remembered"));
+    }
+
+    #[test]
+    fn declining_a_recurring_meeting_can_skip_the_series() {
+        let mut h = Harness::new();
+        h.app.cal_enabled = true;
+        ctrl(&mut h, 'o');
+        h.key(KeyCode::Char('n'));
+        assert!(matches!(&h.app.mode, Mode::Ask(Ask::SkipSeries { key, .. }) if key == "series:standup"));
+        h.key(KeyCode::Char('y'));
+        assert_eq!(h.app.cal_memory.skip["series:standup"], "Acme standup");
+        assert_eq!(review(&h).selected, 1);
+        h.key(KeyCode::Esc);
+        // other days don't offer it anymore
+        h.app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        h.pump();
+        ctrl(&mut h, 'o');
+        assert!(review(&h).items.iter().all(|i| i.note != "Acme standup"));
+        // declining without skipping the series only declines this one
+        h.key(KeyCode::Char('n'));
+        assert!(matches!(&h.app.mode, Mode::Ask(Ask::SkipSeries { .. })));
+        h.key(KeyCode::Char('n'));
+        assert!(!h.app.cal_memory.skip.contains_key("series:sync"));
+    }
+
+    #[test]
+    fn keys_typed_while_a_suggestion_posts_are_dropped() {
+        let mut h = Harness::new();
+        h.app.send(Job::Services { project_id: "project:rensa".into() });
+        h.pump();
+        ctrl(&mut h, 'p');
+        // book without letting the post finish, then press Enter again
+        h.app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert!(h.app.inflight.contains("post"));
+        h.app.on_key(KeyEvent::from(KeyCode::Enter));
+        h.pump();
+        assert_eq!(h.backend.posted.len(), 1, "the second Enter didn't book the next item");
+        assert!(matches!(h.app.mode, Mode::Review));
+        assert_eq!(review(&h).selected, 1);
+    }
+
+    #[test]
+    fn review_keeps_what_is_typed() {
+        let mut h = Harness::new();
+        h.typ("rensa 1 wip");
+        ctrl(&mut h, 'p');
+        assert!(h.app.review.is_none());
+        assert_eq!(h.app.input.text(), "rensa 1 wip");
+        // ^Y in a review doesn't book
+        h.key(KeyCode::Esc);
+        ctrl(&mut h, 'p');
+        ctrl(&mut h, 'y');
+        assert!(h.backend.posted.is_empty());
+    }
+
+    #[test]
+    fn esc_stops_waiting_for_the_calendar() {
+        let mut h = Harness::new();
+        h.app.cal_enabled = true;
+        h.app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(h.app.want_review.is_some() && h.app.busy.is_some());
+        h.key(KeyCode::Esc);
+        assert!(!h.app.quit && h.app.want_review.is_none() && h.app.busy.is_none());
+        // a late answer doesn't open the review anymore
+        let day = h.app.cal_outbox.pop().unwrap();
+        h.app.on_calendar(calendar::Event::Events { day, result: Ok(calendar::demo_events(day)) });
+        assert!(h.app.review.is_none());
+    }
+
+    #[test]
+    fn calendar_off_and_no_booking_without_a_key() {
+        let mut h = Harness::new();
+        ctrl(&mut h, 'o');
+        assert!(h.app.review.is_none());
+        assert!(h.app.toast.as_ref().unwrap().text.contains("turned off"));
+        h.app.cal_enabled = true;
+        ctrl(&mut h, 'o');
+        ctrl(&mut h, 'p'); // ignored while a review is open
+        h.key(KeyCode::Esc);
+        assert!(h.backend.posted.is_empty());
     }
 
     #[test]

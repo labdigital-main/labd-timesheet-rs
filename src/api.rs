@@ -157,6 +157,56 @@ pub fn split_note(note: &str) -> Option<(String, String)> {
     Some((tag.to_uppercase(), summary.trim().to_string()))
 }
 
+/// An assignment planned for the user on one day (Simplicate's capacity planner).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Planned {
+    /// assignment id
+    pub id: String,
+    pub name: String,
+    pub project_id: String,
+    pub service_id: Option<String>,
+    pub service_name: String,
+    pub hourtype_id: Option<String>,
+    pub hourtype_name: String,
+    /// hours planned on that day
+    pub hours: f64,
+}
+
+/// Rows of a v3 `planning.assignment.list` answer (grouped by day) planned on
+/// `date` for `employee_id` (checked here too, not only by the server's filter).
+pub fn parse_planning(v: &Value, date: NaiveDate, employee_id: &str) -> Vec<Planned> {
+    let day = date.format("%Y-%m-%d").to_string();
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let data = v.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+    data.iter()
+        .filter(|a| a.get("isPlanned").and_then(Value::as_bool) != Some(false))
+        .filter(|a| {
+            a.get("employees").and_then(Value::as_array).is_some_and(|es| es.iter().any(|e| e["id"].as_str() == Some(employee_id)))
+        })
+        .filter_map(|a| {
+            let hours: f64 = a
+                .get("spread")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|p| p.get("start").and_then(Value::as_str).and_then(|s| s.get(..10)) == Some(day.as_str()))
+                .filter_map(|p| p.get("hours").and_then(Value::as_f64))
+                .sum();
+            let project_id = s(&a["projectId"]);
+            (hours > 0.0 && !project_id.is_empty()).then(|| Planned {
+                id: s(&a["id"]),
+                name: s(&a["name"]),
+                project_id,
+                service_id: a["service"]["id"].as_str().map(String::from),
+                service_name: s(&a["service"]["name"]),
+                hourtype_id: a["hourType"]["id"].as_str().map(String::from),
+                hourtype_name: s(&a["hourType"]["name"]),
+                hours: (hours * 100.0).round() / 100.0,
+            })
+        })
+        .collect()
+}
+
 /// The POST body, identical to the python implementation.
 #[allow(clippy::too_many_arguments)]
 pub fn hours_payload(
@@ -192,6 +242,18 @@ pub trait Backend: Send {
     fn hours(&mut self, employee_id: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Hour>>;
     fn post_hours(&mut self, body: &Value) -> Result<Value>;
     fn delete_hours(&mut self, id: &str) -> Result<()>;
+    /// What's planned for the employee on `date`.
+    fn planning(&mut self, employee_id: &str, date: NaiveDate) -> Result<Vec<Planned>>;
+}
+
+/// `https://x.simplicate.nl/api/v2` -> `https://x.simplicate.app/api/v3`
+pub fn v3_base(v2_url: &str) -> Result<String> {
+    let origin = crate::oauth::origin(v2_url)?;
+    let origin = match origin.strip_suffix(".simplicate.nl") {
+        Some(name) => format!("{name}.simplicate.app"),
+        None => origin,
+    };
+    Ok(format!("{origin}/api/v3"))
 }
 
 /// HTTP client for Simplicate (Simplicate answers 403 without a User-Agent).
@@ -267,10 +329,21 @@ impl HttpBackend {
         path: &str,
         build: &dyn Fn(reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder,
     ) -> Result<Value> {
-        let url = format!("{}{}", self.cfg.url, path);
+        self.send_url(method, &format!("{}{}", self.cfg.url, path), false, build)
+    }
+
+    /// [`HttpBackend::send`] to a full url; `v3`: API v3 wants key/secret as a bearer token.
+    fn send_url(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        v3: bool,
+        build: &dyn Fn(reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder,
+    ) -> Result<Value> {
         for attempt in 0.. {
-            let rb = build(self.http.request(method.clone(), &url));
+            let rb = build(self.http.request(method.clone(), url));
             let rb = match &self.session {
+                None if v3 => rb.bearer_auth(format!("{}:{}", self.cfg.key, self.cfg.secret)),
                 None => rb.header("Authentication-Key", &self.cfg.key).header("Authentication-Secret", &self.cfg.secret),
                 Some(_) => rb.bearer_auth(self.token()?),
             };
@@ -296,6 +369,7 @@ impl HttpBackend {
                 .and_then(|v| {
                     v.get("errors")
                         .or_else(|| v.get("message"))
+                        .or_else(|| v.get("detail"))
                         .map(|e| e.to_string())
                 })
                 .unwrap_or_else(|| text.chars().take(200).collect());
@@ -381,6 +455,30 @@ impl Backend for HttpBackend {
         self.send(reqwest::Method::DELETE, &format!("/hours/hours/{id}"), &|rb| rb)?;
         Ok(())
     }
+
+    fn planning(&mut self, employee_id: &str, date: NaiveDate) -> Result<Vec<Planned>> {
+        const PER_PAGE: usize = 30;
+        let url = format!("{}/planning.assignment.list", v3_base(&self.cfg.url)?);
+        let (start, end) = (date.format("%Y-%m-%d").to_string(), (date + chrono::Duration::days(1)).format("%Y-%m-%d").to_string());
+        let mut out = Vec::new();
+        for page in 1.. {
+            let query = q(&[
+                ("start", &start),
+                ("end", &end),
+                ("groupBy", "day"),
+                ("employees[]", employee_id),
+                ("page", &page.to_string()),
+                ("itemsPerPage", &PER_PAGE.to_string()),
+            ]);
+            let body = self.send_url(reqwest::Method::GET, &url, true, &|rb| rb.query(&query))?;
+            let n = body.get("data").and_then(Value::as_array).map_or(0, Vec::len);
+            out.extend(parse_planning(&body, date, employee_id));
+            if n < PER_PAGE || page >= 20 {
+                break;
+            }
+        }
+        Ok(out)
+    }
 }
 
 // ---------------------------------------------------------------- fake
@@ -388,6 +486,7 @@ impl Backend for HttpBackend {
 /// In-memory backend for tests and `--demo`.
 #[derive(Default)]
 pub struct FakeBackend {
+    pub planned: Vec<Planned>,
     pub projects: Vec<Project>,
     pub services: Vec<(String, Service)>, // (project_id, service)
     pub hours: Vec<Hour>,
@@ -471,7 +570,21 @@ impl FakeBackend {
             hours.push(mk(hours.len(), d, 0.5, "[ACME] standup", "acme2", "Acme - Operate & Optimise", "acme-oo", "Operate & Optimise", true));
         }
         hours.push(mk(hours.len(), today, 2.0, "[RENSA] api work", "rensa", "Rensa - Development Fase", "rensa-dev", "Development", true));
-        FakeBackend { projects, services, hours, delay: Some(Duration::from_millis(250)), ..Default::default() }
+        let plan = |id: &str, name: &str, pid: &str, sid: &str, sname: &str, hours: f64| Planned {
+            id: format!("assignment:{id}"),
+            name: name.into(),
+            project_id: format!("project:{pid}"),
+            service_id: Some(format!("service:{sid}")),
+            service_name: sname.into(),
+            hourtype_id: Some("hourstype:be".into()),
+            hourtype_name: "Backend developer".into(),
+            hours,
+        };
+        let planned = vec![
+            plan("rensa", "Sprint work", "rensa", "rensa-dev", "Development", 6.0),
+            plan("acme", "Operate", "acme2", "acme-oo", "Operate & Optimise", 1.5),
+        ];
+        FakeBackend { planned, projects, services, hours, delay: Some(Duration::from_millis(250)), ..Default::default() }
     }
 }
 
@@ -552,11 +665,42 @@ impl Backend for FakeBackend {
         self.hours.retain(|h| h.id != id);
         Ok(())
     }
+
+    /// The same plan every day.
+    fn planning(&mut self, _employee_id: &str, _date: NaiveDate) -> Result<Vec<Planned>> {
+        self.nap();
+        Ok(self.planned.clone())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_planned_assignments() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let row = |id: &str, emp: &str, hours: f64, planned: bool| {
+            json!({"id": id, "name": "Sprint", "isPlanned": planned, "projectId": "project:p",
+                   "service": {"id": "service:s", "name": "Dev"}, "hourType": {"id": "hourstype:be", "name": "Backend"},
+                   "employees": [{"id": emp, "name": "x"}],
+                   "spread": [{"start": "2026-11-26", "end": "2026-11-27", "hours": hours}]})
+        };
+        let v = json!({"metadata": {}, "data": [
+            row("a1", "employee:me", 3.5, true),
+            row("a2", "employee:other", 2.0, true),  // the filter was ignored: not mine
+            row("a3", "employee:me", 0.0, true),     // nothing on this day
+            row("a4", "employee:me", 1.0, false),    // still to plan
+        ]});
+        let got = parse_planning(&v, day, "employee:me");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], Planned {
+            id: "a1".into(), name: "Sprint".into(), project_id: "project:p".into(),
+            service_id: Some("service:s".into()), service_name: "Dev".into(),
+            hourtype_id: Some("hourstype:be".into()), hourtype_name: "Backend".into(), hours: 3.5,
+        });
+        assert_eq!(v3_base("https://labdigital.simplicate.nl/api/v2").unwrap(), "https://labdigital.simplicate.app/api/v3");
+    }
 
     #[test]
     fn dry_run_never_sends_writes() {
