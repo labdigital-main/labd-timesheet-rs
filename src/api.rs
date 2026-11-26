@@ -237,6 +237,18 @@ pub fn hours_payload(
     })
 }
 
+/// An API key Simplicate can't name the employee of (it lacks "MCP usage").
+#[derive(Debug)]
+pub struct KeyCannotIdentify;
+
+impl std::fmt::Display for KeyCannotIdentify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", crate::t!("setup.key_needs_mcp"))
+    }
+}
+
+impl std::error::Error for KeyCannotIdentify {}
+
 // ---------------------------------------------------------------- backend
 
 pub type Query = Vec<(String, String)>;
@@ -463,10 +475,7 @@ impl Backend for HttpBackend {
                 let rows: Vec<Employee> = self.get_all("/hrm/employee", &q(&[("q[name]", &self.cfg.user)]))?;
                 rows.into_iter().next().ok_or_else(|| anyhow!("no Simplicate employee named `{}` ({e})", self.cfg.user))
             }
-            Err(crate::mcp::CallError::Unauthorized) if self.session.is_none() => Err(anyhow!(
-                "Simplicate can't tell who this API key belongs to: enable \"MCP usage\" for the key \
-                 (Simplicate → Settings → API keys), or log in with your Simplicate account (`auth=oauth`)"
-            )),
+            Err(crate::mcp::CallError::Unauthorized) if self.session.is_none() => Err(KeyCannotIdentify.into()),
             Err(e) => Err(anyhow!("Simplicate didn't say who you are: {e}")),
         }
     }

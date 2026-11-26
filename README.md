@@ -157,6 +157,25 @@ calendar, and the week panel are in both.
   `cargo build --no-default-features` gives a terminal-only build (it can even be linked
   statically against musl).
 
+### Languages
+
+Timesheet speaks English, Dutch, German, French and Spanish.
+
+- **Default:** it follows the system's language: `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` or `LANG`,
+  else the system's preferred languages (on a Mac, System Settings → Language & Region). It uses
+  the first supported one, else English.
+- **Switching:** in the window, use the **Language** menu at the top. It's also on the setup and
+  login screens. F3 works in both the window and the terminal. Every language is listed in its own
+  name, with **System (…)** first to follow the system again.
+- **Remembered:** the choice is kept in `~/.config/timesheet-rs/settings.json`, but not with
+  `--dry-run` or `--demo`.
+- **What stays English:** `--help` and other command-line output, and error details that come from
+  Simplicate, Jira or Microsoft. Notes written to Simplicate (`[TAG] …`) aren't translated either.
+- **Translations:** they are in `locales/*.json`. A test checks that every text exists in every
+  language with the same placeholders. Other tests draw the window and the terminal UI in each
+  language: every control must have a screen-reader name, the font must have every symbol, and the
+  terminal must fit 80×24.
+
 ### Week panel
 
 On a terminal at least 104 columns wide, a panel next to the week lists the hours booked per
@@ -250,6 +269,7 @@ login is kept in `~/.config/timesheet-rs/outlook-oauth.json` (mode 600); delete 
 | Ctrl+P                 | book what's planned for the day            |
 | Ctrl+O                 | book the day's Outlook meetings            |
 | F2                     | show / hide the week panel                 |
+| F3                     | choose the language                        |
 | F1                     | help                                       |
 | Esc / Ctrl+C           | cancel / quit                              |
 

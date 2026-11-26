@@ -7,6 +7,7 @@ use crate::api::{Backend, HttpBackend};
 use crate::config::{self, Auth, Config, DEFAULT_URL};
 use crate::input::LineInput;
 use crate::oauth;
+use crate::t;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
@@ -20,12 +21,20 @@ use unicode_width::UnicodeWidthStr;
 
 const ACCENT: Color = Color::Cyan;
 const DIM: Color = Color::DarkGray;
-const LABELS: [&str; 2] = ["API key", "API secret"];
-const HINTS: [&str; 2] = [
-    "the API key of your Simplicate account (with \"MCP usage\" enabled)",
-    "the API secret that belongs to the key",
-];
-const LABEL_W: usize = 14;
+fn labels() -> [String; 2] {
+    [t!("setup.api_key"), t!("setup.api_secret")]
+}
+
+fn hints() -> [String; 2] {
+    [t!("setup.api_key_hint"), t!("setup.api_secret_hint")]
+}
+
+/// Width of the label column: the longest label (in this language), plus room.
+fn label_w() -> usize {
+    let mut all = labels().to_vec();
+    all.extend(["Simplicate".to_string(), t!("setup.sign_in")]);
+    all.iter().map(|l| l.width()).max().unwrap_or(0) + 3
+}
 
 #[derive(Default)]
 pub struct Form {
@@ -95,8 +104,8 @@ pub fn run(terminal: &mut DefaultTerminal, path: &Path) -> Result<Option<Config>
                 KeyCode::Char('c') if ctrl => {}
                 KeyCode::Char('c') => {
                     let msg = match copy_to_clipboard(&p.url) {
-                        Some(how) => format!("  ✓ link copied ({how})"),
-                        None => "  ✗ no clipboard tool found — select the link above instead".into(),
+                        Some(how) => format!("  ✓ {}", t!("setup.link_copied", how = how)),
+                        None => format!("  ✗ {}", t!("setup.no_clipboard")),
                     };
                     print_plain(&format!("{msg}\n"))?;
                     continue;
@@ -104,7 +113,7 @@ pub fn run(terminal: &mut DefaultTerminal, path: &Path) -> Result<Option<Config>
                 _ => continue,
             }
             form.pending = None;
-            form.error = Some("login cancelled".into());
+            form.error = Some(t!("setup.login_cancelled"));
             back_to_form(terminal)?;
             continue;
         }
@@ -177,7 +186,12 @@ fn print_plain(text: &str) -> Result<()> {
 fn show_login_link(url: &str) -> Result<()> {
     crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen)?;
     print_plain(&format!(
-        "\n  ◷ timesheet · log in to Simplicate\n\n         \x20 Your browser should show the Simplicate login. If it didn't, open this link:\n\n         {url}\n\n         \x20 c copy link    esc cancel        waiting for you to log in…\n\n"
+        "\n  ◷ timesheet · {}\n\n           {}\n\n         {url}\n\n           c {}    esc {}        {}\n\n",
+        t!("setup.login_title"),
+        t!("setup.login_link_hint"),
+        t!("setup.copy_link"),
+        t!("setup.cancel"),
+        t!("setup.waiting"),
     ))
 }
 
@@ -210,7 +224,7 @@ fn copy_to_clipboard(text: &str) -> Option<&'static str> {
     }
     use base64::Engine;
     let osc = format!("\x1b]52;c;{}\x07", base64::engine::general_purpose::STANDARD.encode(text));
-    print_plain(&osc).ok().map(|_| "via the terminal, if it supports OSC 52")
+    print_plain(&osc).ok().map(|_| "OSC 52")
 }
 
 /// A usable stored login (refreshed if needed) -> `true`; else start the
@@ -261,12 +275,12 @@ pub(crate) fn check(form: &Form) -> Result<String, String> {
         Ok(e) => Ok(e.name),
         Err(e) => {
             let msg = format!("{e:#}");
-            Err(if msg.contains("MCP usage") {
-                msg
+            Err(if e.downcast_ref::<crate::api::KeyCannotIdentify>().is_some() {
+                t!("setup.key_needs_mcp")
             } else if msg.contains("401") || msg.contains("403") {
-                if form.use_key { "Simplicate rejected the API key/secret".into() } else { "Simplicate rejected the login".into() }
+                if form.use_key { t!("setup.key_rejected") } else { t!("setup.login_rejected") }
             } else {
-                format!("could not reach Simplicate: {msg}")
+                t!("setup.unreachable", error = msg)
             })
         }
     }
@@ -293,18 +307,18 @@ fn draw(f: &mut ratatui::Frame, form: &Form, path: &Path) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
-        .title(Span::styled(" ◷ timesheet · setup ", Style::new().fg(ACCENT).bold()))
+        .title(Span::styled(format!(" ◷ timesheet · {} ", t!("setup.title")), Style::new().fg(ACCENT).bold()))
         .padding(Padding::new(2, 2, 1, 0));
     let inner = block.inner(r);
     f.render_widget(block, r);
 
     let label = |s: &str, focused: bool| {
         let st = if focused { Style::new().fg(ACCENT).bold() } else { Style::new() };
-        Span::styled(format!("{s:<LABEL_W$}"), st)
+        Span::styled(format!("{s:<w$}", w = label_w()), st)
     };
     let mut lines = vec![
         Line::from(vec![
-            Span::raw("No "),
+            Span::raw(format!("{} ", t!("setup.no_file_before"))),
             Span::styled(
                 match dirs::home_dir().and_then(|h| path.strip_prefix(h).ok().map(|r| format!("~/{}", r.display()))) {
                     Some(p) => p,
@@ -312,31 +326,31 @@ fn draw(f: &mut ratatui::Frame, form: &Form, path: &Path) {
                 },
                 Style::new().bold(),
             ),
-            Span::raw(" yet — let's create it."),
+            Span::raw(format!(" {}", t!("setup.no_file_after"))),
         ]),
         Line::raw(""),
         Line::from(vec![label("Simplicate", false), Span::styled(DEFAULT_URL, Style::new().fg(DIM))]),
     ];
-    let values = form.values();
-    for i in 0..form.count() {
+    let labels = labels();
+    for (i, value) in form.values().iter().enumerate().take(form.count()) {
         let text = form.fields[i].text();
         let shown = if i == 1 { "•".repeat(text.chars().count()) } else { text };
-        let mark = if values[i].is_empty() { Span::raw("") } else { Span::styled("  ✓", Style::new().fg(Color::Green)) };
-        lines.push(Line::from(vec![label(LABELS[i], form.focus == i && form.pending.is_none()), Span::raw(shown), mark]));
+        let mark = if value.is_empty() { Span::raw("") } else { Span::styled("  ✓", Style::new().fg(Color::Green)) };
+        lines.push(Line::from(vec![label(&labels[i], form.focus == i && form.pending.is_none()), Span::raw(shown), mark]));
     }
     if !form.use_key {
         lines.push(Line::from(vec![
-            label("Sign in", false),
-            Span::raw("with your Simplicate account, in the browser"),
+            label(&t!("setup.sign_in"), false),
+            Span::raw(t!("setup.sign_in_how")),
         ]));
     }
     lines.push(Line::raw(""));
-    let hint = if form.use_key { HINTS[form.focus.min(1)] } else { "who you are comes from your Simplicate login" };
+    let hint = if form.use_key { hints()[form.focus.min(1)].clone() } else { t!("setup.who_from_login") };
     lines.push(Line::from(Span::styled(hint, Style::new().fg(DIM))));
     lines.push(Line::raw(""));
     lines.push(match (&form.pending, &form.error, form.checking) {
-        (Some(_), _, _) => Line::from(Span::styled("waiting for you to log in in the browser…", Style::new().fg(ACCENT))),
-        (_, _, true) => Line::from(Span::styled("checking with Simplicate…", Style::new().fg(ACCENT))),
+        (Some(_), _, _) => Line::from(Span::styled(t!("setup.waiting_browser"), Style::new().fg(ACCENT))),
+        (_, _, true) => Line::from(Span::styled(t!("setup.checking"), Style::new().fg(ACCENT))),
         (_, Some(e), _) => Line::from(Span::styled(format!("✗ {e}"), Style::new().fg(Color::Red))),
         _ => Line::raw(""),
     });
@@ -348,22 +362,22 @@ fn draw(f: &mut ratatui::Frame, form: &Form, path: &Path) {
         ]
     };
     let keys = if form.pending.is_some() {
-        hint("esc", "cancel login")
+        hint("esc", &t!("setup.cancel_login"))
     } else {
         let enter = match (form.complete(), form.use_key) {
-            (false, _) => "next",
-            (true, true) => "check & save",
-            (true, false) => "log in",
+            (false, _) => t!("setup.next"),
+            (true, true) => t!("setup.check_save"),
+            (true, false) => t!("setup.log_in"),
         };
-        let mut keys = hint("⏎", enter);
+        let mut keys = hint("⏎", &enter);
         if form.use_key {
-            keys.extend(hint("⇥", "field"));
+            keys.extend(hint("⇥", &t!("setup.field")));
         }
-        keys.extend(hint("^K", if form.use_key { "browser login" } else { "use API key" }));
+        keys.extend(hint("^K", &if form.use_key { t!("setup.browser_login") } else { t!("setup.use_key") }));
         if form.use_key && form.error.is_some() {
-            keys.extend(hint("^S", "save unchecked"));
+            keys.extend(hint("^S", &t!("setup.save_unchecked")));
         }
-        keys.extend(hint("esc", "quit"));
+        keys.extend(hint("esc", &t!("setup.quit")));
         keys
     };
     lines.push(Line::from(keys));
@@ -374,7 +388,7 @@ fn draw(f: &mut ratatui::Frame, form: &Form, path: &Path) {
         let fi = &form.fields[form.focus];
         let before: String = fi.text().chars().take(fi.cursor()).collect();
         let before_w = if form.focus == 1 { before.chars().count() } else { before.width() };
-        f.set_cursor_position(Position { x: inner.x + (LABEL_W + before_w) as u16, y: inner.y + 3 + form.focus as u16 });
+        f.set_cursor_position(Position { x: inner.x + (label_w() + before_w) as u16, y: inner.y + 3 + form.focus as u16 });
     }
 }
 

@@ -8,6 +8,7 @@ use crate::api::{Planned, Project};
 use crate::app::{App, Draft, Level, Mode};
 use crate::calendar::{self, CalEvent};
 use crate::hours::fmt_hm;
+use crate::t;
 use crossterm::event::KeyCode;
 use chrono::NaiveDate;
 use std::collections::HashSet;
@@ -68,10 +69,10 @@ impl Review {
 
     pub fn title(&self) -> String {
         let what = match self.source {
-            Source::Planning => "Planned",
-            Source::Calendar => "Calendar",
+            Source::Planning => t!("review.title_planned"),
+            Source::Calendar => t!("review.title_calendar"),
         };
-        format!(" {what} · {} ", self.date.format("%a %-d %b"))
+        format!(" {what} · {} ", crate::i18n::date(self.date, "%a %-d %b"))
     }
 }
 
@@ -87,9 +88,9 @@ pub enum Ask {
 impl Ask {
     pub fn question(&self) -> String {
         match self {
-            Ask::Remember { tag, subject, recurring: true, .. } => format!("Book every “{subject}” on {tag} from now on?"),
-            Ask::Remember { tag, subject, .. } => format!("Book meetings called “{subject}” on {tag} from now on?"),
-            Ask::SkipSeries { subject, .. } => format!("Skip every occurrence of “{subject}” from now on?"),
+            Ask::Remember { tag, subject, recurring: true, .. } => t!("ask.remember_series", subject = subject, tag = tag),
+            Ask::Remember { tag, subject, .. } => t!("ask.remember_subject", subject = subject, tag = tag),
+            Ask::SkipSeries { subject, .. } => t!("ask.skip_series", subject = subject),
         }
     }
 }
@@ -103,16 +104,16 @@ impl App {
             return;
         }
         if source == Source::Calendar && !self.cal_enabled {
-            self.toast(Level::Info, "the Outlook calendar is turned off (`[outlook] client_id=` in ~/.timesheet)");
+            self.toast(Level::Info, t!("toast.calendar_off"));
             return;
         }
         if self.employee.is_none() {
-            self.toast(Level::Info, "still connecting to Simplicate…");
+            self.toast(Level::Info, t!("toast.still_connecting"));
             return;
         }
         // the input line is used for booking: don't throw away what's typed there
         if !self.input.is_empty() || self.editing.is_some() {
-            self.toast(Level::Info, "clear the input line first (esc)");
+            self.toast(Level::Info, t!("toast.clear_input_first"));
             return;
         }
         // always read afresh: plans and meetings change during the day
@@ -132,8 +133,8 @@ impl App {
         }
         self.want_review = Some((source, date));
         self.busy = Some(match source {
-            Source::Planning => "reading your planning".to_string(),
-            Source::Calendar => "reading your Outlook calendar".to_string(),
+            Source::Planning => t!("busy.reading_planning"),
+            Source::Calendar => t!("busy.reading_calendar"),
         });
         self.try_open_review();
     }
@@ -163,12 +164,14 @@ impl App {
             Source::Calendar => self.meeting_suggestions(date),
         };
         if items.is_empty() {
-            let what = match source {
-                Source::Planning => "nothing planned",
-                Source::Calendar => "no meetings",
+            let day = crate::i18n::date(date, "%a %-d %b");
+            let msg = match (source, already > 0) {
+                (Source::Planning, false) => t!("toast.nothing_planned", day = day),
+                (Source::Planning, true) => t!("toast.nothing_planned_left", day = day, count = already),
+                (Source::Calendar, false) => t!("toast.no_meetings", day = day),
+                (Source::Calendar, true) => t!("toast.no_meetings_left", day = day, count = already),
             };
-            let extra = if already > 0 { format!(" left ({already} already booked or skipped)") } else { String::new() };
-            self.toast(Level::Info, format!("{what}{extra} on {}", date.format("%a %-d %b")));
+            self.toast(Level::Info, msg);
             return;
         }
         self.review = Some(Review { source, date, items, selected: 0 });
@@ -219,17 +222,20 @@ impl App {
                 already += 1;
                 continue;
             }
-            let project = self.project_by_id(&p.project_id, if p.name.is_empty() { "planned project" } else { &p.name });
+            let fallback = if p.name.is_empty() { t!("review.planned_project") } else { p.name.clone() };
+            let project = self.project_by_id(&p.project_id, &fallback);
             let tag = self.tag_for_project(&project);
             let service = if p.service_name.is_empty() { String::new() } else { format!(" › {}", p.service_name) };
             let mut detail = format!("→ {tag}");
             if !p.name.is_empty() {
                 detail.push_str(&format!(" · {}", p.name));
             }
-            detail.push_str(&format!(" · planned {}", fmt_hm(p.hours)));
-            if logged > 0.0 {
-                detail.push_str(&format!(", {} logged", fmt_hm(logged)));
-            }
+            detail.push_str(" · ");
+            detail.push_str(&if logged > 0.0 {
+                t!("review.planned_logged", planned = fmt_hm(p.hours), logged = fmt_hm(logged))
+            } else {
+                t!("review.planned", planned = fmt_hm(p.hours))
+            });
             out.push(Suggestion {
                 origin: Origin::Planned(p.clone()),
                 hours: left,
@@ -275,10 +281,10 @@ impl App {
                 .or_else(|| self.cal_memory.remember.get(&calendar::subject_key(&e.subject)))
                 .cloned();
             let (tag, ticket, why) = match remembered {
-                Some(t) => (Some(t), None, "remembered"),
+                Some(t) => (Some(t), None, t!("review.why_remembered")),
                 None => match calendar::tag_in_subject(&e.subject, &known) {
-                    Some((t, k)) => (Some(t), k, "from the subject"),
-                    None => (None, None, ""),
+                    Some((t, k)) => (Some(t), k, t!("review.why_subject")),
+                    None => (None, None, String::new()),
                 },
             };
             let detail = match &tag {
@@ -286,7 +292,7 @@ impl App {
                     let what = self.memo(t).map(|m| format!(" · {}", m.project.name)).unwrap_or_default();
                     format!("→ {}{what} ({why})", ticket.as_deref().unwrap_or(t))
                 }
-                None => "no project yet: ⏎ to choose one".to_string(),
+                None => t!("review.no_project_yet"),
             };
             let recurring = if e.series.is_some() { "  ↻" } else { "" };
             out.push(Suggestion {
@@ -336,7 +342,7 @@ impl App {
             Ask::Remember { key, tag, .. } if yes => {
                 self.cal_memory.remember.insert(key, tag.clone());
                 self.save_cal_memory();
-                self.toast(Level::Success, format!("remembered: booked on {tag} from now on"));
+                self.toast(Level::Success, t!("toast.remembered", tag = tag));
             }
             Ask::SkipSeries { key, subject } if yes => {
                 self.cal_memory.skip.insert(key.clone(), subject.clone());
@@ -346,7 +352,7 @@ impl App {
                         it.status = Status::Skipped;
                     }
                 }
-                self.toast(Level::Info, format!("“{subject}” won't be offered again"));
+                self.toast(Level::Info, t!("toast.series_skipped", subject = subject));
             }
             _ => {}
         }
@@ -408,7 +414,7 @@ impl App {
     fn edit_selected(&mut self) {
         let Some((_, s)) = self.selected() else { return };
         let Some(tag) = s.ticket.clone().or(s.tag.clone()) else {
-            self.toast(Level::Info, "no tag yet: ⏎ to choose a project first");
+            self.toast(Level::Info, t!("toast.no_tag_yet"));
             return;
         };
         self.input.set(format!("{} {} {}", tag.to_lowercase(), fmt_hm(s.hours), s.note).trim_end());
@@ -419,7 +425,7 @@ impl App {
         if let Some(r) = self.review.take() {
             let (b, s) = (r.count(Status::Booked), r.count(Status::Skipped));
             if b + s > 0 {
-                self.toast(Level::Info, format!("{b} booked, {s} skipped"));
+                self.toast(Level::Info, t!("toast.review_summary", booked = b, skipped = s));
             }
         }
         self.mode = Mode::Normal;
@@ -473,7 +479,7 @@ impl App {
 
     fn save_cal_memory(&mut self) {
         if let Err(e) = self.cal_memory.save() {
-            self.toast(Level::Error, format!("cannot save calendar choices: {e:#}"));
+            self.toast(Level::Error, t!("toast.calendar_not_saved", error = format!("{e:#}")));
         }
     }
 
@@ -490,19 +496,20 @@ impl App {
                     self.want_review = None;
                     self.busy = None;
                 }
-                self.toast(Level::Error, format!("Outlook: {e}"));
+                self.toast(Level::Error, t!("toast.outlook_error", error = e));
             }
             calendar::Event::LoginStarted { url } => {
                 self.login_link = Some(("Outlook".into(), url));
-                self.toast(Level::Info, "Outlook: log in in the browser tab that just opened (or quit and run `timesheet --outlook-login`)")
+                let msg = if self.in_window { t!("toast.outlook_login_window") } else { t!("toast.outlook_login") };
+                self.toast(Level::Info, msg)
             }
             calendar::Event::LoginDone(Ok(())) => {
                 self.login_link = None;
-                self.toast(Level::Success, "logged in to Outlook")
+                self.toast(Level::Success, t!("toast.outlook_logged_in"))
             }
             calendar::Event::LoginDone(Err(e)) => {
                 self.login_link = None;
-                self.toast(Level::Error, format!("Outlook login failed: {e}"))
+                self.toast(Level::Error, t!("toast.outlook_login_failed", error = e))
             }
         }
     }

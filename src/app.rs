@@ -12,6 +12,7 @@ use crate::hours::{fmt_hm, parse_hours};
 use crate::input::LineInput;
 use crate::jira;
 use crate::resolve::{ProjectLookup, service_open};
+use crate::t;
 use crate::worker::{Event, Job, JobKind};
 use chrono::{Datelike, Duration, NaiveDate};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -250,6 +251,24 @@ pub enum Mode {
     /// suggestions from the planning or the calendar ([`App::review`])
     Review,
     Ask(Ask),
+    /// choosing the language: the highlighted option of [`language_options`]
+    Language(usize),
+}
+
+/// The languages to choose from: the system's, then each one.
+pub fn language_options() -> Vec<crate::i18n::Choice> {
+    let mut v = vec![crate::i18n::Choice::System];
+    v.extend(crate::i18n::Lang::ALL.map(crate::i18n::Choice::Fixed));
+    v
+}
+
+/// How a language choice is shown: each language in itself; the system choice
+/// says which language that is.
+pub fn language_label(c: crate::i18n::Choice) -> String {
+    match c {
+        crate::i18n::Choice::System => t!("lang.system", lang = crate::i18n::system().native()),
+        crate::i18n::Choice::Fixed(l) => l.native().to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -326,6 +345,10 @@ pub struct App {
     /// a review asked for, opened once its data is in
     pub want_review: Option<(crate::review::Source, NaiveDate)>,
     pub dry_run: bool,
+    /// shown in the window (not the terminal): messages mention buttons, not commands
+    pub in_window: bool,
+    /// the language: the system's, or chosen (F3)
+    pub language: crate::i18n::Choice,
     pub quit: bool,
 }
 
@@ -387,10 +410,35 @@ impl App {
             review: None,
             want_review: None,
             dry_run: false,
+            in_window: false,
+            language: crate::i18n::Choice::System,
             quit: false,
         };
         app.send(Job::Init { from: today - Duration::days(MAX_DAYS_BACK), to: today });
         app
+    }
+
+    /// Show text in this language from now on; remembered (except in dry-run or
+    /// demo, which save nothing).
+    pub fn set_language(&mut self, choice: crate::i18n::Choice) {
+        self.language = choice;
+        crate::i18n::set(choice.lang());
+        if !self.dry_run
+            && self.cfg.path.is_some()
+            && let Err(e) = crate::i18n::save_choice(choice)
+        {
+            self.toast(Level::Error, t!("toast.language_not_saved", error = format!("{e:#}")));
+            return;
+        }
+        self.toast(Level::Info, t!("toast.language", lang = language_label(choice)));
+    }
+
+    /// F3: choose the language (only when nothing else is going on).
+    pub fn open_language(&mut self) {
+        if self.draft.is_none() && matches!(self.mode, Mode::Normal) {
+            let i = language_options().iter().position(|c| *c == self.language).unwrap_or(0);
+            self.mode = Mode::Language(i);
+        }
     }
 
     pub(crate) fn send(&mut self, job: Job) {
@@ -536,19 +584,20 @@ impl App {
                 self.busy = None;
                 if let Some(d) = self.draft.take() {
                     self.remember(&d);
-                    let what = format!(
-                        "{} on {} · {}",
-                        fmt_hm(d.hours),
-                        d.ticket.as_deref().unwrap_or(&d.tag),
-                        d.service.as_ref().map(|s| s.name.as_str()).unwrap_or("")
+                    let what = t!(
+                        "toast.what",
+                        hours = fmt_hm(d.hours),
+                        tag = d.ticket.as_deref().unwrap_or(&d.tag),
+                        service = d.service.as_ref().map(|s| s.name.as_str()).unwrap_or("")
                     );
-                    let (prefix, updated) =
-                        if self.dry_run { ("dry-run: would log", "dry-run: would update") } else { ("logged", "updated") };
                     let note = self.saved_note.take().map(|n| format!(" · {n}")).unwrap_or_default();
-                    match replaced {
-                        Some(Err(e)) => self.toast(Level::Error, format!("{prefix} {what}, but removing the old entry failed: {e}")),
-                        Some(Ok(())) => self.toast(Level::Success, format!("{updated}: {what}{note}")),
-                        None => self.toast(Level::Success, format!("{prefix} {what}{note}")),
+                    match (replaced, self.dry_run) {
+                        (Some(Err(e)), false) => self.toast(Level::Error, t!("toast.logged_old_kept", what = what, error = e)),
+                        (Some(Err(e)), true) => self.toast(Level::Error, t!("toast.dry_logged_old_kept", what = what, error = e)),
+                        (Some(Ok(())), false) => self.toast(Level::Success, t!("toast.updated", what = what) + &note),
+                        (Some(Ok(())), true) => self.toast(Level::Success, t!("toast.dry_updated", what = what) + &note),
+                        (None, false) => self.toast(Level::Success, t!("toast.logged", what = what) + &note),
+                        (None, true) => self.toast(Level::Success, t!("toast.dry_logged", what = what) + &note),
                     }
                     self.input.clear();
                     self.editing = None;
@@ -570,7 +619,7 @@ impl App {
             Event::Deleted { id } => {
                 self.inflight.remove(&format!("delete:{id}"));
                 self.busy = None;
-                self.toast(Level::Success, if self.dry_run { "dry-run: would delete entry" } else { "entry deleted" });
+                self.toast(Level::Success, if self.dry_run { t!("toast.dry_deleted") } else { t!("toast.deleted") });
                 self.load_week(true);
             }
             Event::Failed { job, error } => {
@@ -579,14 +628,15 @@ impl App {
                 match kind {
                     JobKind::Init => {
                         self.init_error = true;
-                        self.toast(Level::Error, format!("cannot connect to Simplicate: {error} — ^R to retry"));
+                        let retry = if self.in_window { t!("toast.cannot_connect_window", error = error) } else { t!("toast.cannot_connect", error = error) };
+                        self.toast(Level::Error, retry);
                     }
-                    JobKind::Week => self.toast(Level::Error, format!("loading hours failed: {error}")),
+                    JobKind::Week => self.toast(Level::Error, t!("toast.week_failed", error = error)),
                     JobKind::OpenProjects | JobKind::SetConfig => {} // only used for completion
                     JobKind::Planning => {
                         self.want_review = None;
                         self.busy = None;
-                        self.toast(Level::Error, format!("reading your planning failed: {error}"));
+                        self.toast(Level::Error, t!("toast.planning_failed", error = error));
                     }
                     // the panel shows booked hours only, and says why
                     JobKind::PlannedWeek => {
@@ -596,7 +646,7 @@ impl App {
                     }
                     JobKind::Delete => {
                         self.busy = None;
-                        self.toast(Level::Error, format!("delete failed: {error}"));
+                        self.toast(Level::Error, t!("toast.delete_failed", error = error));
                     }
                     JobKind::Lookup | JobKind::Services | JobKind::Post => {
                         if let Some(d) = self.draft.take() {
@@ -612,9 +662,9 @@ impl App {
                                     self.cache.project_service.remove(&p.id);
                                 }
                                 self.cache.save();
-                                self.toast(Level::Error, format!("submission failed: {error} — cached choices for {} reset", d.tag));
+                                self.toast(Level::Error, t!("toast.post_failed", error = error, tag = d.tag));
                             } else {
-                                self.toast(Level::Error, format!("lookup failed: {error}"));
+                                self.toast(Level::Error, t!("toast.lookup_failed", error = error));
                             }
                             self.back_to_review();
                         }
@@ -748,21 +798,20 @@ impl App {
             }
             jira::Event::LoginStarted { url } => {
                 self.login_link = Some(("Jira".into(), url));
-                self.toast(
-                    Level::Info,
-                    "Jira: log in in the browser tab that just opened to see ticket titles (or quit and run `timesheet --jira-login`)",
-                )
+                let msg = if self.in_window { t!("toast.jira_login_window") } else { t!("toast.jira_login") };
+                self.toast(Level::Info, msg)
             }
             jira::Event::LoginDone(Ok(())) => {
                 self.login_link = None;
-                self.toast(Level::Success, "logged in to Jira");
+                self.toast(Level::Success, t!("toast.jira_logged_in"));
                 // fetch again what failed for lack of a login
                 self.jira.retain(|_, t| !matches!(t, JiraTitle::Failed(_)));
                 self.prefetch();
             }
             jira::Event::LoginDone(Err(e)) => {
                 self.login_link = None;
-                self.toast(Level::Error, format!("Jira login failed: {e} — run `timesheet --jira-login` to retry"))
+                let msg = if self.in_window { t!("toast.jira_login_failed_window", error = e) } else { t!("toast.jira_login_failed", error = e) };
+                self.toast(Level::Error, msg)
             }
         }
     }
@@ -824,13 +873,13 @@ impl App {
 
     pub fn submit(&mut self) {
         if self.draft.is_some() {
-            self.toast(Level::Info, "still working on the previous entry…");
+            self.toast(Level::Info, t!("toast.still_working"));
             return;
         }
         let Some(p) = self.parsed() else { return };
         let hours = match p.hours {
             None => {
-                self.toast(Level::Error, format!("how many hours on {}? e.g. `{} 1.30 what you did`", p.label(), p.label().to_lowercase()));
+                self.toast(Level::Error, t!("toast.how_many_hours", tag = p.label(), example = p.label().to_lowercase()));
                 return;
             }
             Some(Err(e)) => {
@@ -909,7 +958,7 @@ impl App {
             if d.project.is_none() && d.tag.is_empty() {
                 // a meeting without a tag: choose from all open projects
                 if self.open_projects.is_empty() {
-                    self.cancel_draft("the list of projects is still loading — try again in a moment");
+                    self.cancel_draft(&t!("toast.projects_loading"));
                     return;
                 }
                 let mut projects = self.open_projects.clone();
@@ -919,8 +968,8 @@ impl App {
                     .iter()
                     .map(|p| PickItem { label: format!("{}  {}", p.project_number, p.name), detail: p.org().to_string(), badge: None })
                     .collect();
-                let title = format!("Project for “{}” — type to search", d.summary);
-                self.open_picker(Picker::new(title, "project".into(), items, PickData::Projects(projects), None));
+                let title = t!("picker.project_for_meeting", subject = d.summary);
+                self.open_picker(Picker::new(title, t!("picker.kind_project"), items, PickData::Projects(projects), None));
                 return;
             }
             if d.project.is_none() {
@@ -940,15 +989,15 @@ impl App {
                         .iter()
                         .map(|p| PickItem { label: format!("{}  {}", p.project_number, p.name), detail: p.org().to_string(), badge: None })
                         .collect();
-                    let title = format!("Project for {}", d.tag);
-                    self.open_picker(Picker::new(title, "project".into(), items, PickData::Projects(projects), pre));
+                    let title = t!("picker.project_for", tag = d.tag);
+                    self.open_picker(Picker::new(title, t!("picker.kind_project"), items, PickData::Projects(projects), pre));
                     return;
                 }
                 let Some(lk) = self.lookups.get(&d.tag) else {
                     if self.employee.is_some() {
                         self.send(Job::Lookup { tag: d.tag.clone(), date: d.date });
                     }
-                    self.busy = Some(format!("looking up {} in Simplicate", d.tag));
+                    self.busy = Some(t!("busy.looking_up", tag = d.tag));
                     return;
                 };
                 if !lk.fallback && lk.candidates.len() == 1 {
@@ -960,7 +1009,7 @@ impl App {
                     continue;
                 }
                 if lk.candidates.is_empty() {
-                    self.cancel_draft("no open projects found");
+                    self.cancel_draft(&t!("toast.no_open_projects"));
                     return;
                 }
                 let mut projects = lk.candidates.clone();
@@ -973,11 +1022,11 @@ impl App {
                     .map(|p| PickItem { label: format!("{}  {}", p.project_number, p.name), detail: p.org().to_string(), badge: None })
                     .collect();
                 let title = if lk.fallback {
-                    format!("No project matches {} — pick one", d.tag)
+                    t!("picker.no_project_matches", tag = d.tag)
                 } else {
-                    format!("{} matches {} projects", d.tag, projects.len())
+                    t!("picker.tag_matches", tag = d.tag, count = projects.len())
                 };
-                self.open_picker(Picker::new(title, "project".into(), items, PickData::Projects(projects), pre));
+                self.open_picker(Picker::new(title, t!("picker.kind_project"), items, PickData::Projects(projects), pre));
                 return;
             }
             let project = d.project.clone().unwrap();
@@ -986,14 +1035,14 @@ impl App {
             if d.service.is_none() {
                 let Some(all) = self.services.get(&project.id) else {
                     self.send(Job::Services { project_id: project.id.clone() });
-                    self.busy = Some(format!("loading services of {}", project.name));
+                    self.busy = Some(t!("busy.loading_services", project = project.name));
                     return;
                 };
                 let list: Vec<Service> =
                     all.iter().filter(|s| !s.hour_types.is_empty() && service_open(s, d.date)).cloned().collect();
                 if list.is_empty() {
                     self.cache.forget(&d.tag);
-                    self.cancel_draft(&format!("{} has no services open for hours on {}", project.name, d.date.format("%d %b")));
+                    self.cancel_draft(&t!("toast.no_open_services", project = project.name, date = crate::i18n::date(d.date, "%-d %b")));
                     if let Some(t) = &mut self.toast {
                         t.level = Level::Error;
                     }
@@ -1006,7 +1055,7 @@ impl App {
                         continue;
                     }
                     if found.is_empty() {
-                        self.cancel_draft(&format!("no service of {} matches “{q}”", project.name));
+                        self.cancel_draft(&t!("toast.no_service_matches", project = project.name, query = q));
                         if let Some(t) = &mut self.toast {
                             t.level = Level::Error;
                         }
@@ -1020,8 +1069,8 @@ impl App {
                             badge: Some(s.hour_types.iter().any(|t| t.billable.unwrap_or(false))),
                         })
                         .collect();
-                    let title = format!("{} services of {} match “{q}”", found.len(), project.name);
-                    self.open_picker(Picker::new(title, "service".into(), items, PickData::Services(found), None));
+                    let title = t!("picker.services_match", count = found.len(), project = project.name, query = q);
+                    self.open_picker(Picker::new(title, t!("picker.kind_service"), items, PickData::Services(found), None));
                     return;
                 }
                 let preferred = d
@@ -1043,8 +1092,8 @@ impl App {
                         badge: Some(s.hour_types.iter().any(|t| t.billable.unwrap_or(false))),
                     })
                     .collect();
-                let title = format!("Service for {} · {}", d.tag, project.name);
-                self.open_picker(Picker::new(title, "service".into(), items, PickData::Services(list), pre));
+                let title = t!("picker.service_for", tag = d.tag, project = project.name);
+                self.open_picker(Picker::new(title, t!("picker.kind_service"), items, PickData::Services(list), pre));
                 return;
             }
             let service = d.service.clone().unwrap();
@@ -1073,14 +1122,14 @@ impl App {
                         badge: Some(t.billable.unwrap_or(false)),
                     })
                     .collect();
-                let title = format!("Hour type for {} · {}", d.tag, service.name);
-                self.open_picker(Picker::new(title, "hour type".into(), items, PickData::Types(list), pre));
+                let title = t!("picker.type_for", tag = d.tag, service = service.name);
+                self.open_picker(Picker::new(title, t!("picker.kind_type"), items, PickData::Types(list), pre));
                 return;
             }
 
             // 4. post
             let Some(emp) = self.employee.clone() else {
-                self.busy = Some("connecting to Simplicate".into());
+                self.busy = Some(t!("busy.connecting"));
                 return;
             };
             if self.inflight.contains("post") {
@@ -1091,12 +1140,12 @@ impl App {
             if let Some(key) = &d.ticket {
                 match self.jira.get(key).cloned() {
                     Some(JiraTitle::Pending(_)) => {
-                        self.busy = Some(format!("reading {key} from Jira"));
+                        self.busy = Some(t!("busy.reading_jira", key = key));
                         return;
                     }
                     Some(JiraTitle::Found(title)) => summary = jira::describe(&title, &d.typed),
-                    Some(JiraTitle::Missing) => self.add_note(format!("{key} not found in Jira")),
-                    Some(JiraTitle::Failed(e)) => self.add_note(format!("no Jira title: {e}")),
+                    Some(JiraTitle::Missing) => self.add_note(t!("note.jira_not_found", key = key)),
+                    Some(JiraTitle::Failed(e)) => self.add_note(t!("note.jira_no_title", error = e)),
                     None => {}
                 }
             }
@@ -1112,7 +1161,7 @@ impl App {
             if self.inflight.contains("post") {
                 return;
             }
-            self.busy = Some(format!("logging {} on {}", fmt_hm(d.hours), d.ticket.as_deref().unwrap_or(&d.tag)));
+            self.busy = Some(t!("busy.logging", hours = fmt_hm(d.hours), tag = d.ticket.as_deref().unwrap_or(&d.tag)));
             self.send(Job::Post { body, replace: d.replace.clone() });
             return;
         }
@@ -1202,10 +1251,10 @@ impl App {
             self.cfg.set_project_number(&key, &number)
         };
         match result {
-            Ok(()) if self.dry_run => self.saved_note = Some(format!("would add {key}={number} to ~/.timesheet")),
-            Ok(()) if self.cfg.path.is_some() => self.saved_note = Some(format!("added {key}={number} to ~/.timesheet")),
-            Ok(()) => self.saved_note = Some(format!("{key}={number} (demo: not saved)")),
-            Err(e) => self.toast(Level::Error, format!("could not update ~/.timesheet: {e:#}")),
+            Ok(()) if self.dry_run => self.saved_note = Some(t!("note.would_add_tag", line = format!("{key}={number}"))),
+            Ok(()) if self.cfg.path.is_some() => self.saved_note = Some(t!("note.added_tag", line = format!("{key}={number}"))),
+            Ok(()) => self.saved_note = Some(t!("note.demo_tag", line = format!("{key}={number}"))),
+            Err(e) => self.toast(Level::Error, t!("toast.config_not_updated", error = format!("{e:#}"))),
         }
         self.send(Job::SetConfig(Box::new(self.cfg.clone())));
         let lookup = ProjectLookup { candidates: vec![project.clone()], fallback: false };
@@ -1220,7 +1269,7 @@ impl App {
         if clamped != d {
             self.toast(
                 Level::Info,
-                if d > self.today { "can't log hours in the future" } else { "older than 60 days — use Simplicate" },
+                if d > self.today { t!("toast.future") } else { t!("toast.too_old") },
             );
         }
         if clamped != self.date {
@@ -1252,11 +1301,11 @@ impl App {
 
     fn start_edit(&mut self) {
         let Some(h) = self.selected_entry().cloned() else {
-            self.toast(Level::Info, "select an entry with ↑/↓ first");
+            self.toast(Level::Info, t!("toast.select_first"));
             return;
         };
         if !h.editable() {
-            self.toast(Level::Info, "leave and locked entries can't be edited here");
+            self.toast(Level::Info, t!("toast.cannot_edit"));
             return;
         }
         let tag = self.tag_for_entry(&h).unwrap_or_default();
@@ -1270,11 +1319,11 @@ impl App {
 
     fn ask_delete(&mut self) {
         let Some(h) = self.selected_entry().cloned() else {
-            self.toast(Level::Info, "select an entry with ↑/↓ first");
+            self.toast(Level::Info, t!("toast.select_first"));
             return;
         };
         if !h.editable() {
-            self.toast(Level::Info, "leave and locked entries can't be deleted here");
+            self.toast(Level::Info, t!("toast.cannot_delete"));
             return;
         }
         self.mode = Mode::ConfirmDelete(h);
@@ -1293,7 +1342,7 @@ impl App {
             self.send(Job::OpenProjects { date: self.today });
             self.weeks.retain(|k, _| *k == monday_of(self.date));
             self.load_week(true);
-            self.toast(Level::Info, "refreshing…");
+            self.toast(Level::Info, t!("toast.refreshing"));
         }
     }
 
@@ -1317,7 +1366,7 @@ impl App {
             Mode::ConfirmDelete(h) => {
                 if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter) {
                     let id = h.id.clone();
-                    self.busy = Some("deleting entry".into());
+                    self.busy = Some(t!("busy.deleting"));
                     self.send(Job::Delete { id });
                 }
                 self.mode = Mode::Normal;
@@ -1327,7 +1376,7 @@ impl App {
                 match key.code {
                     KeyCode::Esc => {
                         self.mode = Mode::Normal;
-                        self.cancel_draft("cancelled");
+                        self.cancel_draft(&t!("toast.cancelled"));
                     }
                     KeyCode::Enter => {
                         if let Some(i) = p.current() {
@@ -1377,6 +1426,26 @@ impl App {
                 }
                 return;
             }
+            Mode::Language(i) => {
+                let n = language_options().len();
+                match key.code {
+                    KeyCode::Up => *i = i.saturating_sub(1),
+                    KeyCode::Down => *i = (*i + 1).min(n - 1),
+                    KeyCode::Char(c) if c.is_ascii_digit() && (1..=n).contains(&(c as usize - '0' as usize)) => {
+                        let choice = language_options()[c as usize - '1' as usize];
+                        self.mode = Mode::Normal;
+                        self.set_language(choice);
+                    }
+                    KeyCode::Enter => {
+                        let choice = language_options()[*i];
+                        self.mode = Mode::Normal;
+                        self.set_language(choice);
+                    }
+                    KeyCode::Esc | KeyCode::F(3) => self.mode = Mode::Normal,
+                    _ => {}
+                }
+                return;
+            }
             Mode::Normal => {}
         }
 
@@ -1388,7 +1457,7 @@ impl App {
                 return;
             }
             if key.code != KeyCode::Esc {
-                self.toast(Level::Info, "working on it… esc to cancel");
+                self.toast(Level::Info, t!("toast.working"));
                 return;
             }
         }
@@ -1455,7 +1524,7 @@ impl App {
             }
             KeyCode::Esc => {
                 if self.draft.is_some() {
-                    self.cancel_draft("cancelled");
+                    self.cancel_draft(&t!("toast.cancelled"));
                 } else if self.want_review.take().is_some() {
                     self.busy = None;
                 } else if self.editing.is_some() {
@@ -1471,6 +1540,7 @@ impl App {
             }
             KeyCode::F(1) => self.mode = Mode::Help,
             KeyCode::F(2) => self.panel = !self.panel,
+            KeyCode::F(3) => self.open_language(),
             KeyCode::Char('?') if self.input.is_empty() => self.mode = Mode::Help,
             KeyCode::PageUp => self.set_date(self.date - Duration::days(1)),
             KeyCode::PageDown => self.set_date(self.date + Duration::days(1)),
@@ -2159,6 +2229,31 @@ mod tests {
         // F2 toggles the panel
         h.key(KeyCode::F(2));
         assert!(!h.app.panel);
+    }
+
+    #[test]
+    fn switches_language_with_f3() {
+        use crate::i18n::{self, Choice, Lang};
+        let mut h = Harness::new();
+        h.key(KeyCode::F(3));
+        assert!(matches!(h.app.mode, Mode::Language(0)), "starts at the current choice (system)");
+        // 3: the third option (System, English, Nederlands, …)
+        h.key(KeyCode::Char('3'));
+        assert_eq!(h.app.language, Choice::Fixed(Lang::Nl));
+        assert_eq!(i18n::current(), Lang::Nl);
+        assert!(h.app.toast.as_ref().unwrap().text.contains("taal: Nederlands"));
+        // messages from now on are Dutch
+        h.typ("zzzz");
+        h.key(KeyCode::Enter);
+        assert!(h.app.toast.as_ref().unwrap().text.contains("hoeveel uur"), "{:?}", h.app.toast);
+        // back to the system's language, with arrows and Enter
+        h.app.input.clear();
+        h.key(KeyCode::F(3));
+        h.key(KeyCode::Up);
+        h.key(KeyCode::Up);
+        h.key(KeyCode::Enter);
+        assert_eq!(h.app.language, Choice::System);
+        i18n::set(Lang::En);
     }
 
     #[test]
