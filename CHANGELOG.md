@@ -1,5 +1,16 @@
 # timesheet
 
+## 0.8.0
+
+### Minor Changes
+
+- fbf8195: macOS installer: each release now has `Timesheet-X.Y.Z.pkg`, which puts Timesheet (one app for Apple silicon and Intel, with an icon) in Applications and the `timesheet` command in `/usr/local/bin`. It isn't signed by Apple yet, so macOS asks once to allow it. On Linux, `timesheet --install-desktop` adds Timesheet to the application menu. The window has an icon.
+- fbf8195: `user=` is no longer needed in `~/.timesheet`: timesheet asks Simplicate which employee is behind your login (through Simplicate's MCP server) and shows the name Simplicate has. Setup no longer asks for your name. An API key needs "MCP usage" enabled in Simplicate for this; an existing `user=` line is only used when the key can't tell.
+
+### Patch Changes
+
+- fbf8195: macOS: shortcut hints in the window read "Cmd+P" instead of a "⌘" symbol the window's font can't draw.
+
 ## 0.7.0
 
 ### Minor Changes
