@@ -3860,7 +3860,7 @@ dependencies = [
 
 [[package]]
 name = "timesheet"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "base64",
