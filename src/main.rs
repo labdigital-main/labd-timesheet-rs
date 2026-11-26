@@ -9,6 +9,7 @@ mod gui;
 mod hours;
 mod input;
 mod jira;
+mod mcp;
 mod oauth;
 mod resolve;
 mod review;
@@ -32,6 +33,8 @@ USAGE:
     timesheet --ls [TAG]
     timesheet --jira-login
     timesheet --outlook-login
+    timesheet --install-desktop
+    timesheet --whoami
 
 OPTIONS:
     -n, --dry-run, --dry
@@ -45,6 +48,9 @@ OPTIONS:
                 log in to Jira (Atlassian) in the browser, printing the link
     --outlook-login
                 log in to Outlook (Microsoft) in the browser, printing the link
+    --install-desktop
+                Linux: add Timesheet to the application menu (this user)
+    --whoami    show which Simplicate employee your login belongs to
     -h, --help  show this help
 
 Configuration is read from ~/.timesheet (shared with the python tool). With
@@ -64,9 +70,9 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     // refuse anything unknown: a mistyped --dry-run must never run for real
-    const FLAGS: [&str; 14] = [
+    const FLAGS: [&str; 16] = [
         "-h", "--help", "-V", "--version", "--demo", "--dry-run", "--dry", "-n", "--ls", "--jira-login", "--outlook-login", "--gui",
-        "--tui", "-t",
+        "--tui", "-t", "--install-desktop", "--whoami",
     ];
     let ls_arg = args.iter().position(|a| a == "--ls").map(|i| i + 1);
     for (i, a) in args.iter().enumerate() {
@@ -101,6 +107,35 @@ fn main() -> Result<()> {
             std::process::exit(1);
         };
         return jira::login_interactive(&site);
+    }
+    if has("--whoami") {
+        let loaded = start::load(false, true)?;
+        let start::Conn::Http(backend) = &loaded.conn else { unreachable!() };
+        if loaded.cfg.oauth {
+            backend.authenticate(&|url| eprintln!("Log in to Simplicate in your browser. If it didn't open, visit:\n  {url}\n"))?;
+        }
+        return match backend.whoami() {
+            Ok(e) => {
+                println!("{} ({})", e.name, e.id);
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("timesheet: Simplicate didn't say who you are: {e}");
+                if !loaded.cfg.user.is_empty() {
+                    eprintln!("(timesheet falls back to `user={}` from ~/.timesheet)", loaded.cfg.user);
+                }
+                std::process::exit(1);
+            }
+        };
+    }
+    if has("--install-desktop") {
+        #[cfg(all(target_os = "linux", feature = "gui"))]
+        return install_desktop_entry();
+        #[cfg(not(all(target_os = "linux", feature = "gui")))]
+        {
+            eprintln!("timesheet: --install-desktop is for Linux builds with the window");
+            std::process::exit(2);
+        }
     }
     if has("--outlook-login") {
         let cfg = config::Config::load().unwrap_or_default();
@@ -237,10 +272,51 @@ fn list(mut b: Box<dyn api::Backend>, cfg: &config::Config, tag: Option<&String>
     Ok(())
 }
 
-/// Started as `Timesheet.app` (from Finder or the Dock): open the window.
+/// Started as `Timesheet.app` from Finder or the Dock: open the window. (The
+/// `timesheet` command in /usr/local/bin points into the app too, but runs in a
+/// terminal, so it follows the usual choice, e.g. the terminal UI over SSH.)
 fn launched_as_mac_app() -> bool {
     cfg!(target_os = "macos")
         && std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
+        && !std::io::IsTerminal::is_terminal(&std::io::stdout())
+}
+
+/// Linux: add Timesheet to the desktop's application menu (for this user).
+#[cfg(all(target_os = "linux", feature = "gui"))]
+fn install_desktop_entry() -> Result<()> {
+    use anyhow::Context;
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"));
+    let icon = data.join("icons/hicolor/256x256/apps/timesheet.png");
+    let entry = data.join("applications/timesheet.desktop");
+    for p in [&icon, &entry] {
+        std::fs::create_dir_all(p.parent().unwrap()).with_context(|| format!("cannot create {}", p.display()))?;
+    }
+    std::fs::write(&icon, gui::ICON_PNG).with_context(|| format!("cannot write {}", icon.display()))?;
+    let text = desktop_entry(&exe.to_string_lossy());
+    std::fs::write(&entry, text).with_context(|| format!("cannot write {}", entry.display()))?;
+    println!("added Timesheet to the application menu:\n  {}\n  {}", entry.display(), icon.display());
+    println!("it starts {} — run this again if you move that file", exe.display());
+    Ok(())
+}
+
+/// A freedesktop.org menu entry starting `exe`.
+#[cfg(any(test, all(target_os = "linux", feature = "gui")))]
+fn desktop_entry(exe: &str) -> String {
+    // Exec quoting: a path with spaces or specials goes in double quotes, escaped
+    let quoted = if exe.chars().all(|c| c.is_alphanumeric() || "/._-+".contains(c)) {
+        exe.to_string()
+    } else {
+        format!("\"{}\"", exe.replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$"))
+    };
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Timesheet\nGenericName=Time registration\n\
+         Comment=Log your hours in Simplicate\nExec={quoted} --gui\nIcon=timesheet\nTerminal=false\n\
+         Categories=Office;ProjectManagement;\nKeywords=hours;time;Simplicate;\nStartupWMClass=timesheet\n"
+    )
 }
 
 /// Which interface to start.
@@ -287,6 +363,15 @@ mod tests {
 
     fn base() -> Choice {
         Choice { force_gui: false, force_tui: false, has_window: true, mac: false, mac_app: false, display: true, ssh: false }
+    }
+
+    #[test]
+    fn desktop_entry_starts_the_window() {
+        let e = desktop_entry("/home/jane/.local/bin/timesheet");
+        assert!(e.contains("\nExec=/home/jane/.local/bin/timesheet --gui\n"), "{e}");
+        assert!(e.contains("\nIcon=timesheet\n") && e.contains("\nTerminal=false\n") && e.contains("\nStartupWMClass=timesheet\n"));
+        let odd = desktop_entry("/home/jane/my apps/time$heet");
+        assert!(odd.contains("Exec=\"/home/jane/my apps/time\\$heet\" --gui"), "{odd}");
     }
 
     #[test]

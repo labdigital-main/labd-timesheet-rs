@@ -242,7 +242,8 @@ pub fn hours_payload(
 pub type Query = Vec<(String, String)>;
 
 pub trait Backend: Send {
-    fn employee(&mut self, name: &str) -> Result<Employee>;
+    /// The employee behind the credentials.
+    fn current_employee(&mut self) -> Result<Employee>;
     fn projects(&mut self, query: &Query) -> Result<Vec<Project>>;
     fn services(&mut self, query: &Query) -> Result<Vec<Service>>;
     fn hours(&mut self, employee_id: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Hour>>;
@@ -309,6 +310,25 @@ impl HttpBackend {
         let pending = self.start_login()?;
         notice(&pending.url);
         self.finish_login(pending.wait()?)
+    }
+
+    /// Who Simplicate says is behind the credentials, asked through its MCP
+    /// server (the REST API has no "who am I"); never from `user=`.
+    pub fn whoami(&self) -> Result<Employee, crate::mcp::CallError> {
+        let bearer = match &self.session {
+            Some(_) => self.token()?,
+            None => format!("{}:{}", self.cfg.key, self.cfg.secret),
+        };
+        let url = crate::mcp::simplicate_url(&self.cfg.url)?;
+        let (id, name) = crate::mcp::identify_employee(&self.http, &url, &bearer)?;
+        let name = match name {
+            Some(n) => n,
+            None => {
+                let v = self.send(reqwest::Method::GET, &format!("/hrm/employee/{id}"), &|rb| rb)?;
+                v["data"]["name"].as_str().unwrap_or_default().to_string()
+            }
+        };
+        Ok(Employee { id, name })
     }
 
     /// With `auth=oauth`: no usable login (after trying a refresh).
@@ -435,11 +455,20 @@ fn q(pairs: &[(&str, &str)]) -> Query {
 }
 
 impl Backend for HttpBackend {
-    fn employee(&mut self, name: &str) -> Result<Employee> {
-        let rows: Vec<Employee> = self.get_all("/hrm/employee", &q(&[("q[name]", name)]))?;
-        rows.into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("no simplicate employee named `{name}`"))
+    fn current_employee(&mut self) -> Result<Employee> {
+        match self.whoami() {
+            Ok(e) => Ok(e),
+            // an older config may still name the user (`user=`, from the python tool)
+            Err(e) if !self.cfg.user.is_empty() => {
+                let rows: Vec<Employee> = self.get_all("/hrm/employee", &q(&[("q[name]", &self.cfg.user)]))?;
+                rows.into_iter().next().ok_or_else(|| anyhow!("no Simplicate employee named `{}` ({e})", self.cfg.user))
+            }
+            Err(crate::mcp::CallError::Unauthorized) if self.session.is_none() => Err(anyhow!(
+                "Simplicate can't tell who this API key belongs to: enable \"MCP usage\" for the key \
+                 (Simplicate → Settings → API keys), or log in with your Simplicate account (`auth=oauth`)"
+            )),
+            Err(e) => Err(anyhow!("Simplicate didn't say who you are: {e}")),
+        }
     }
 
     fn projects(&mut self, query: &Query) -> Result<Vec<Project>> {
@@ -613,9 +642,9 @@ impl FakeBackend {
 }
 
 impl Backend for FakeBackend {
-    fn employee(&mut self, name: &str) -> Result<Employee> {
+    fn current_employee(&mut self) -> Result<Employee> {
         self.nap();
-        Ok(Employee { id: "employee:me".into(), name: name.into() })
+        Ok(Employee { id: "employee:me".into(), name: "Demo User".into() })
     }
 
     fn projects(&mut self, query: &Query) -> Result<Vec<Project>> {

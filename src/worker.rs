@@ -94,7 +94,7 @@ pub fn spawn(mut backend: Box<dyn Backend>, mut cfg: Config) -> (Sender<Job>, Re
 pub fn run(b: &mut dyn Backend, cfg: &Config, job: Job) -> anyhow::Result<Event> {
     Ok(match job {
         Job::Init { from, to } => {
-            let employee = b.employee(&cfg.user)?;
+            let employee = b.current_employee()?;
             let history = b.hours(&employee.id, from, to)?;
             Event::Ready { employee, history }
         }
