@@ -166,6 +166,14 @@ impl Shell {
         s
     }
 
+    /// The timesheet itself, in the language chosen on these screens (which, in
+    /// dry-run or demo, isn't saved for it to read back).
+    fn open(&self, loaded: crate::start::Loaded) -> Stage {
+        let (mut app, rt) = loaded.start();
+        app.language = self.language;
+        Stage::Main(Box::new(Gui::new(app, rt)))
+    }
+
     /// Load the config and check the login on a thread (it may refresh over the network).
     fn connect(&self) -> Stage {
         let (demo, dry_run) = (self.demo, self.dry_run);
@@ -200,10 +208,7 @@ impl eframe::App for Shell {
             && let Ok(c) = rx.try_recv()
         {
             self.stage = match c {
-                Connected::Ready(loaded) => {
-                    let (app, rt) = loaded.start();
-                    Stage::Main(Box::new(Gui::new(app, rt)))
-                }
+                Connected::Ready(loaded) => self.open(*loaded),
                 Connected::Login(loaded, pending) => Stage::Login { loaded, pending },
                 Connected::Failed(e) => Stage::Failed(e),
             };
@@ -236,10 +241,7 @@ impl eframe::App for Shell {
                         crate::start::Conn::Demo(_) => Ok(()),
                     });
                     match r {
-                        Ok(()) => {
-                            let (app, rt) = loaded.start();
-                            Stage::Main(Box::new(Gui::new(app, rt)))
-                        }
+                        Ok(()) => self.open(*loaded),
                         Err(e) => Stage::Failed(t!("gui.login_failed", error = format!("{e:#}"))),
                     }
                 }
@@ -355,22 +357,34 @@ impl Shell {
 /// True when the choice changed.
 fn language_menu(ui: &mut egui::Ui, choice: &mut crate::i18n::Choice) -> bool {
     let before = *choice;
-    let label = ui.label(t!("lang.title"));
-    choice_flag(ui, *choice);
-    egui::ComboBox::from_id_salt("language")
-        .selected_text(crate::app::language_label(*choice))
-        .width(190.0)
-        .show_ui(ui, |ui| {
-            for c in crate::app::language_options() {
-                ui.horizontal(|ui| {
-                    choice_flag(ui, c);
-                    ui.selectable_value(choice, c, crate::app::language_label(c));
-                });
-            }
-        })
-        .response
-        .labelled_by(label.id)
-        .on_hover_text("F3");
+    let shown = *choice;
+    let combo = |ui: &mut egui::Ui, choice: &mut crate::i18n::Choice| {
+        egui::ComboBox::from_id_salt("language")
+            .selected_text(crate::app::language_label(shown))
+            .width(190.0)
+            .show_ui(ui, |ui| {
+                for c in crate::app::language_options() {
+                    ui.horizontal(|ui| {
+                        choice_flag(ui, c);
+                        ui.selectable_value(choice, c, crate::app::language_label(c));
+                    });
+                }
+            })
+            .response
+            .on_hover_text("F3")
+    };
+    // it reads "Language [flag] [menu]" in any layout: a right-to-left one (the
+    // right side of a row) places widgets from the right, so add them reversed
+    if ui.layout().prefer_right_to_left() {
+        let menu = combo(ui, choice);
+        choice_flag(ui, shown);
+        let label = ui.label(t!("lang.title"));
+        let _ = menu.labelled_by(label.id);
+    } else {
+        let label = ui.label(t!("lang.title"));
+        choice_flag(ui, shown);
+        let _ = combo(ui, choice).labelled_by(label.id);
+    }
     *choice != before
 }
 
@@ -754,6 +768,20 @@ impl Gui {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
+        let mut choice = self.app.language;
+        let mut changed = false;
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| self.header_left(ui),
+            |ui| changed = language_menu(ui, &mut choice),
+        );
+        if changed {
+            self.app.set_language(choice);
+        }
+        ui.add_space(4.0);
+    }
+
+    fn header_left(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Lazy").on_hover_text(TAGLINE);
             match &self.app.employee {
@@ -793,13 +821,7 @@ impl Gui {
             if ui.button(t!("gui.help")).on_hover_text("F1").clicked() {
                 self.app.mode = Mode::Help;
             }
-            ui.separator();
-            let mut choice = self.app.language;
-            if language_menu(ui, &mut choice) {
-                self.app.set_language(choice);
-            }
         });
-        ui.add_space(4.0);
     }
 
     // ------------------------------------------------------------ week
@@ -1439,7 +1461,7 @@ mod tests {
     use crate::cache::Cache;
     use crate::config::Config;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     fn harness() -> Harness<'static, Gui> {
         let mut b = FakeBackend::demo();
@@ -1647,6 +1669,65 @@ mod tests {
         // the window is German now
         h.get_by_label(&t!("gui.today"));
         crate::i18n::set(crate::i18n::Lang::En);
+    }
+
+    /// The language label, then the menu, left to right on one row, inside the window.
+    fn language_menu_reads_in_order<S>(h: &Harness<'static, S>, width: f32) -> egui::Rect {
+        // the menu is named by the "Language" label next to it
+        let node = h.get_by_label("Language");
+        let menu = node.rect();
+        let b = node.accesskit_node().labelled_by().next().expect("labelled by the label").bounding_box().expect("label on screen");
+        let label = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+        assert!(label.right() < menu.left(), "label left of the menu (with the flag between): {label:?} {menu:?}");
+        assert!(label.center().y > menu.top() && label.center().y < menu.bottom(), "on one row");
+        assert!(menu.right() <= width + 0.5, "inside the window");
+        menu
+    }
+
+    #[test]
+    fn language_menu_sits_at_the_right_and_reads_in_order() {
+        for width in [1180.0, 760.0] {
+            let mut h = Harness::builder().with_size(egui::vec2(width, 700.0)).build_eframe(|_| {
+                let mut b = FakeBackend::demo();
+                b.delay = None;
+                let cfg = Config::default();
+                let mut app = App::new(cfg.clone(), Cache::default(), chrono::Local::now().date_naive());
+                let rt = Runtime::start(&mut app, Box::new(b), cfg, true, false);
+                Gui::new(app, rt)
+            });
+            wait(&mut h, "connected", |g| g.app.employee.is_some());
+            let menu = language_menu_reads_in_order(&h, width);
+            // on the header's first row, with the app's name
+            let name = h.get_by_label("Lazy").rect();
+            assert!(menu.top() < name.bottom() && menu.bottom() > name.top(), "first row: {menu:?} vs {name:?}");
+        }
+        // the setup screens put it at the top right
+        let mut s = Harness::builder()
+            .with_size(egui::vec2(900.0, 600.0))
+            .build_eframe(|_| Shell { stage: Stage::Setup(Box::default()), demo: true, dry_run: false, language: crate::i18n::Choice::System });
+        settle(&mut s);
+        let menu = language_menu_reads_in_order(&s, 900.0);
+        assert!(menu.right() > 800.0, "at the right: {menu:?}");
+    }
+
+    #[test]
+    fn a_language_chosen_before_the_timesheet_carries_over() {
+        use crate::i18n::{Choice, Lang};
+        // in demo the choice isn't saved, so the timesheet can't read it back
+        let mut h = Harness::builder().with_size(egui::vec2(900.0, 600.0)).build_eframe(|_| {
+            let mut s = Shell { stage: Stage::Failed(String::new()), demo: true, dry_run: false, language: Choice::Fixed(Lang::De) };
+            s.stage = s.connect();
+            s
+        });
+        for _ in 0..300 {
+            h.step();
+            if matches!(h.state().stage, Stage::Main(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let Stage::Main(g) = &h.state().stage else { panic!("the timesheet didn't open") };
+        assert_eq!(g.app.language, Choice::Fixed(Lang::De));
     }
 
     #[test]
