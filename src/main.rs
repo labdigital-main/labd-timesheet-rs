@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod cache;
+mod calendar;
 mod complete;
 mod config;
 mod hours;
@@ -8,6 +9,7 @@ mod input;
 mod jira;
 mod oauth;
 mod resolve;
+mod review;
 mod setup;
 mod ui;
 mod worker;
@@ -22,6 +24,7 @@ USAGE:
     timesheet [--dry-run] [--demo]
     timesheet --ls [TAG]
     timesheet --jira-login
+    timesheet --outlook-login
 
 OPTIONS:
     -n, --dry-run, --dry
@@ -31,6 +34,8 @@ OPTIONS:
     --ls [TAG]  list matching projects (and their services) for TAG, or all open projects
     --jira-login
                 log in to Jira (Atlassian) in the browser, printing the link
+    --outlook-login
+                log in to Outlook (Microsoft) in the browser, printing the link
     -h, --help  show this help
 
 Configuration is read from ~/.timesheet (shared with the python tool). With
@@ -40,13 +45,18 @@ Tags that look like Jira tickets (ABC-123) get the ticket title as their
 description, read from `[jira] url` (default https://labdigital.atlassian.net;
 set `url=` to turn this off). The Jira login is kept in
 ~/.config/timesheet-rs/jira-oauth.json.
+^P books from your Simplicate planning, ^O from your Outlook calendar
+(`[outlook] tenant` / `client_id`; set `client_id=` to turn it off). The
+Outlook login is kept in ~/.config/timesheet-rs/outlook-oauth.json, choices
+about meetings in ~/.config/timesheet-rs/calendar.json.
 Choices are remembered in ~/.cache/timesheet-rs/cache.json.";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     // refuse anything unknown: a mistyped --dry-run must never run for real
-    const FLAGS: [&str; 10] = ["-h", "--help", "-V", "--version", "--demo", "--dry-run", "--dry", "-n", "--ls", "--jira-login"];
+    const FLAGS: [&str; 11] =
+        ["-h", "--help", "-V", "--version", "--demo", "--dry-run", "--dry", "-n", "--ls", "--jira-login", "--outlook-login"];
     let ls_arg = args.iter().position(|a| a == "--ls").map(|i| i + 1);
     for (i, a) in args.iter().enumerate() {
         if !FLAGS.contains(&a.as_str()) && Some(i) != ls_arg {
@@ -75,6 +85,14 @@ fn main() -> Result<()> {
         };
         return jira::login_interactive(&site);
     }
+    if has("--outlook-login") {
+        let cfg = config::Config::load().unwrap_or_default();
+        let Some((tenant, client_id)) = cfg.outlook() else {
+            eprintln!("timesheet: the Outlook calendar is turned off (`[outlook] client_id=` is empty in ~/.timesheet)");
+            std::process::exit(1);
+        };
+        return calendar::login_interactive(tenant, client_id);
+    }
     let today = chrono::Local::now().date_naive();
 
     // first run: create ~/.timesheet
@@ -101,8 +119,8 @@ fn main() -> Result<()> {
         (cfg, Box::new(api::FakeBackend::demo()), cache::Cache::load(None))
     } else {
         let mut cfg = config::Config::load()?;
-        if !dry_run && let Err(e) = cfg.add_default_jira_url() {
-            eprintln!("timesheet: could not add the Jira url to ~/.timesheet: {e:#}");
+        if !dry_run && let Err(e) = cfg.add_default_jira_url().and_then(|_| cfg.add_default_outlook()) {
+            eprintln!("timesheet: could not add defaults to ~/.timesheet: {e:#}");
         }
         let backend = api::HttpBackend::new(cfg.clone(), dry_run)?;
         if cfg.oauth {
@@ -141,6 +159,22 @@ fn main() -> Result<()> {
         _ => None,
     };
     app.jira_enabled = jira.is_some();
+    let outlook = match cfg.outlook() {
+        Some((tenant, client_id)) if !demo => match calendar::Outlook::new(tenant, client_id) {
+            Ok(client) => Some(calendar::spawn(client)),
+            Err(e) => {
+                app.toast(app::Level::Error, format!("Outlook is unavailable: {e:#}"));
+                None
+            }
+        },
+        _ => None,
+    };
+    // demo: made-up meetings
+    app.cal_enabled = outlook.is_some() || demo;
+    app.cal_memory = calendar::Memory::load((!demo).then(calendar::Memory::path));
+    if dry_run {
+        app.cal_memory.detach();
+    }
     let (jobs, events) = worker::spawn(backend, cfg);
 
     let mut terminal = terminal.unwrap_or_else(ratatui::init);
@@ -153,6 +187,14 @@ fn main() -> Result<()> {
             if let Some((keys, _)) = &jira {
                 for key in app.jira_outbox.drain(..) {
                     let _ = keys.send(key);
+                }
+            }
+            for day in app.cal_outbox.drain(..).collect::<Vec<_>>() {
+                match &outlook {
+                    Some((days, _)) => {
+                        let _ = days.send(day);
+                    }
+                    None => app.on_calendar(calendar::Event::Events { day, result: Ok(calendar::demo_events(day)) }),
                 }
             }
             terminal.draw(|f| ui::draw(f, &app, tick))?;
@@ -175,6 +217,11 @@ fn main() -> Result<()> {
             if let Some((_, titles)) = &jira {
                 while let Ok(ev) = titles.try_recv() {
                     app.on_jira(ev);
+                }
+            }
+            if let Some((_, cal)) = &outlook {
+                while let Ok(ev) = cal.try_recv() {
+                    app.on_calendar(ev);
                 }
             }
             app.tick();

@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
-chrono = "0.4.45"
+chrono = { version = "0.4.45", features = ["serde"] }
 crossterm = "0.28"
 dirs = "7.0.0"
 fuzzy-matcher = "0.3.7"

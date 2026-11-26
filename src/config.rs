@@ -26,6 +26,10 @@ pub struct Config {
     pub tickets: HashMap<String, String>,
     /// `[jira] url`: None when missing, empty to turn Jira off
     pub jira_url: Option<String>,
+    /// `[outlook] client_id`: None when missing, empty to turn the calendar off
+    pub outlook_client_id: Option<String>,
+    /// `[outlook] tenant`
+    pub outlook_tenant: Option<String>,
     /// file this config was read from (None: in-memory, e.g. --demo)
     pub path: Option<PathBuf>,
 }
@@ -62,6 +66,32 @@ impl Config {
             Some("") => None,
             Some(u) => Some(u),
         }
+    }
+
+    /// Entra tenant and client id for the Outlook calendar; None when turned off.
+    pub fn outlook(&self) -> Option<(&str, &str)> {
+        let client = match self.outlook_client_id.as_deref() {
+            None => crate::calendar::DEFAULT_CLIENT_ID,
+            Some("") => return None,
+            Some(c) => c,
+        };
+        let tenant = self.outlook_tenant.as_deref().filter(|t| !t.is_empty()).unwrap_or(crate::calendar::DEFAULT_TENANT);
+        Some((tenant, client))
+    }
+
+    /// Write the default `[outlook]` tenant and client id when the file has none yet.
+    pub fn add_default_outlook(&mut self) -> Result<()> {
+        if self.outlook_client_id.is_some() {
+            return Ok(());
+        }
+        if let Some(path) = &self.path {
+            let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+            let text = set_key(&text, "outlook", "tenant", crate::calendar::DEFAULT_TENANT);
+            write_preserving(path, &set_key(&text, "outlook", "client_id", crate::calendar::DEFAULT_CLIENT_ID))?;
+        }
+        self.outlook_tenant = Some(crate::calendar::DEFAULT_TENANT.to_string());
+        self.outlook_client_id = Some(crate::calendar::DEFAULT_CLIENT_ID.to_string());
+        Ok(())
     }
 
     /// Write `[jira] url=<default>` to the file when it has no Jira url yet.
@@ -134,6 +164,14 @@ impl Config {
                 .get("jira")
                 .and_then(|items| items.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("url")))
                 .map(|(_, v)| v.trim_end_matches('/').to_string()),
+            outlook_client_id: sections
+                .get("outlook")
+                .and_then(|items| items.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("client_id")))
+                .map(|(_, v)| v.clone()),
+            outlook_tenant: sections
+                .get("outlook")
+                .and_then(|items| items.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("tenant")))
+                .map(|(_, v)| v.clone()),
             path: None,
         };
         let mut required = vec![("user", &cfg.user), ("url", &cfg.url)];
@@ -234,8 +272,11 @@ pub fn initial_config(user: &str, url: &str, auth: Auth) -> String {
         "[simplicate]\nuser={user}\nurl={url}\n{creds}\n\
          [simplicate.project_aliases]\n\n\
          [simplicate.project_numbers]\n\n\
-         [jira]\nurl={}\n",
-        crate::jira::DEFAULT_URL
+         [jira]\nurl={}\n\n\
+         [outlook]\ntenant={}\nclient_id={}\n",
+        crate::jira::DEFAULT_URL,
+        crate::calendar::DEFAULT_TENANT,
+        crate::calendar::DEFAULT_CLIENT_ID
     )
 }
 
@@ -333,6 +374,30 @@ mod tests {
         assert_eq!(off.jira_site(), None);
         let other = Config::parse(&format!("{base}[jira]\nurl=https://acme.atlassian.net/\n")).unwrap();
         assert_eq!(other.jira_site(), Some("https://acme.atlassian.net"));
+    }
+
+    #[test]
+    fn outlook_defaults_and_off() {
+        let fresh = Config::parse(&initial_config("J", DEFAULT_URL, Auth::OAuth)).unwrap();
+        assert_eq!(fresh.outlook(), Some((crate::calendar::DEFAULT_TENANT, crate::calendar::DEFAULT_CLIENT_ID)));
+        let base = "[simplicate]\nuser=x\nurl=https://x\nauth=oauth\n";
+        assert_eq!(Config::parse(base).unwrap().outlook(), Some((crate::calendar::DEFAULT_TENANT, crate::calendar::DEFAULT_CLIENT_ID)));
+        assert_eq!(Config::parse(&format!("{base}[outlook]\nclient_id=\n")).unwrap().outlook(), None);
+        let own = Config::parse(&format!("{base}[outlook]\ntenant=t\nclient_id=c\n")).unwrap();
+        assert_eq!(own.outlook(), Some(("t", "c")));
+
+        let dir = std::env::temp_dir().join(format!("timesheet-outlook-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("timesheet");
+        std::fs::write(&path, base).unwrap();
+        let mut cfg = Config::parse(base).unwrap();
+        cfg.path = Some(path.clone());
+        cfg.add_default_outlook().unwrap();
+        cfg.add_default_outlook().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("[outlook]").count(), 1, "{text}");
+        assert_eq!(Config::parse(&text).unwrap().outlook(), Some((crate::calendar::DEFAULT_TENANT, crate::calendar::DEFAULT_CLIENT_ID)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

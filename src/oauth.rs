@@ -361,7 +361,41 @@ pub fn start_login(http: &Client, origin: &str, previous: Option<&Session>, prov
                 (l, id, redirect)
             }
         };
+    begin(http, meta, listeners, client_id, redirect_uri, origin, provider)
+}
 
+/// Endpoints of a server whose client is registered beforehand (Microsoft Entra:
+/// no discovery at `/.well-known/oauth-authorization-server`, no registration).
+pub struct Registered<'a> {
+    pub issuer: &'a str,
+    pub authorization_endpoint: &'a str,
+    pub token_endpoint: &'a str,
+    pub client_id: &'a str,
+}
+
+/// Start a browser login with a pre-registered public client. Its redirect URI
+/// must be `http://localhost/callback` (loopback: any port is accepted).
+pub fn start_login_registered(http: &Client, r: Registered, provider: Provider) -> Result<Pending> {
+    let meta = Metadata {
+        issuer: r.issuer.to_string(),
+        authorization_endpoint: r.authorization_endpoint.to_string(),
+        token_endpoint: r.token_endpoint.to_string(),
+        registration_endpoint: None,
+    };
+    let listeners = listen(0).context("cannot listen on localhost for the login callback")?;
+    let redirect = format!("http://localhost:{}/callback", listeners[0].local_addr()?.port());
+    begin(http, meta, listeners, r.client_id.to_string(), redirect, r.issuer, provider)
+}
+
+fn begin(
+    http: &Client,
+    meta: Metadata,
+    listeners: Vec<TcpListener>,
+    client_id: String,
+    redirect_uri: String,
+    origin: &str,
+    provider: Provider,
+) -> Result<Pending> {
     let verifier = random_b64(48)?;
     let state = random_b64(16)?;
     let mut url = url::Url::parse(&meta.authorization_endpoint).context("invalid authorization endpoint")?;

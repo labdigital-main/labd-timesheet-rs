@@ -1,6 +1,7 @@
 //! Rendering.
 
 use crate::app::{App, DAY_TARGET, JiraTitle, Level, Mode, Picker};
+use crate::review::{Review, Status};
 use crate::hours::fmt_hm;
 use chrono::{Datelike, Duration, NaiveDate};
 use ratatui::Frame;
@@ -66,8 +67,67 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
             );
         }
         Mode::Help => draw_help(f, area),
+        Mode::Review => {
+            if let Some(rv) = &app.review {
+                draw_review(f, rv, area);
+            }
+        }
+        Mode::Ask(a) => {
+            if let Some(rv) = &app.review {
+                draw_review(f, rv, area);
+            }
+            let q = a.question();
+            let r = centered(area, (q.width() as u16 + 8).clamp(40, 96), 6);
+            f.render_widget(Clear, r);
+            let text = Text::from(vec![
+                Line::raw(q),
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled(" y ", Style::new().fg(Color::Black).bg(OK).bold()),
+                    Span::raw(" yes    "),
+                    Span::styled(" n ", Style::new().fg(Color::Black).bg(DIM).bold()),
+                    Span::raw(" no"),
+                ]),
+            ]);
+            f.render_widget(Paragraph::new(text).block(popup_block(" Remember? ", ACCENT)).alignment(Alignment::Center), r);
+        }
         Mode::Normal => {}
     }
+}
+
+fn draw_review(f: &mut Frame, rv: &Review, area: Rect) {
+    let h = (rv.items.len() as u16 * 2 + 4).clamp(8, 26);
+    let r = centered(area, 96, h);
+    f.render_widget(Clear, r);
+    let title = rv.title();
+    let block = popup_block(&title, ACCENT).title_bottom(
+        Line::from(Span::styled(" ⏎ book · n skip · e edit first · ↑↓ move · esc close ", Style::new().fg(DIM))).centered(),
+    );
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let items: Vec<ListItem> = rv
+        .items
+        .iter()
+        .map(|it| {
+            let (mark, style) = match it.status {
+                Status::Open => ("  ", Style::new()),
+                Status::Booked => ("✓ ", Style::new().fg(OK)),
+                Status::Skipped => ("– ", Style::new().fg(DIM).add_modifier(Modifier::CROSSED_OUT)),
+            };
+            let detail_style = if it.tag.is_none() && it.status == Status::Open { Style::new().fg(WARN) } else { Style::new().fg(DIM) };
+            ListItem::new(vec![
+                Line::from(vec![
+                    Span::styled(mark, style),
+                    Span::styled(format!("{:>5}  ", fmt_hm(it.hours)), style.bold()),
+                    Span::styled(it.label.clone(), style),
+                ]),
+                Line::from(Span::styled(format!("         {}", it.detail), detail_style)),
+            ])
+        })
+        .collect();
+    let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED)).highlight_symbol("▌");
+    let mut state = ListState::default().with_selected(Some(rv.selected));
+    f.render_stateful_widget(list, inner, &mut state);
 }
 
 fn popup_block(title: &str, color: Color) -> Block<'_> {
@@ -552,7 +612,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, _tick: usize) {
     let hints: &[(&str, &str)] = if app.selected.is_some() {
         &[("⏎", "edit"), ("^E", "edit"), ("^D", "delete"), ("esc", "deselect"), ("F1", "help")]
     } else {
-        &[("⏎", "log"), ("PgUp/PgDn", "day"), ("^T", "today"), ("↑↓", "entries"), ("F1", "help"), ("esc", "quit")]
+        &[("⏎", "log"), ("PgUp/PgDn", "day"), ("^P", "planned"), ("^O", "calendar"), ("F1", "help"), ("esc", "quit")]
     };
     for (k, l) in hints {
         spans.extend(key_hint(k, l));
@@ -614,7 +674,7 @@ fn draw_picker(f: &mut Frame, p: &Picker, area: Rect) {
 }
 
 fn draw_help(f: &mut Frame, area: Rect) {
-    let r = centered(area, 70, 24);
+    let r = centered(area, 70, 25);
     f.render_widget(Clear, r);
     let k = |k: &str, d: &str| {
         Line::from(vec![
@@ -629,6 +689,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         k("tag! …  / ⌥⏎", "choose project, service and type again"),
         k("⇥  ↑↓", "complete tag or project (dropdown)"),
         k("tag/service …", "log on a specific service, e.g. rensa/hosting 1"),
+        k("^P  ^O", "book the day's planning / Outlook meetings"),
         Line::raw(""),
         h("hours"),
         k("1  1.30  1:30", "1h · 1h30 · 1h30"),
@@ -717,6 +778,27 @@ mod tests {
         }
         let s = dump(&app, 80, 24);
         assert!(s.contains("ACME matches 2 projects"));
+        if std::env::var("DUMP").is_ok() {
+            println!("{s}");
+        }
+    }
+
+    #[test]
+    fn renders_review_and_question() {
+        let (mut app, _) = app();
+        app.cal_enabled = true;
+        app.start_review(crate::review::Source::Calendar);
+        let day = app.cal_outbox.pop().unwrap();
+        app.on_calendar(crate::calendar::Event::Events { day, result: Ok(crate::calendar::demo_events(day)) });
+        let s = dump(&app, 80, 24);
+        assert!(s.contains("Calendar ·") && s.contains("Weekly team sync") && s.contains("no project yet"), "{s}");
+        if std::env::var("DUMP").is_ok() {
+            println!("{s}");
+        }
+        app.mode = Mode::Ask(crate::review::Ask::SkipSeries { key: "series:x".into(), subject: "Weekly team sync".into() });
+        let s = dump(&app, 80, 24);
+        assert!(s.contains("Skip every occurrence"), "{s}");
+        let _ = dump(&app, 30, 8);
         if std::env::var("DUMP").is_ok() {
             println!("{s}");
         }

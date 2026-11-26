@@ -46,6 +46,7 @@ Or build it yourself:
     timesheet --demo       # fake data, no network, no config needed
     timesheet --ls [TAG]   # show what TAG resolves to (or all open projects)
     timesheet --jira-login # log in to Jira in the browser (prints the link)
+    timesheet --outlook-login  # log in to Outlook in the browser (prints the link)
 
 Type `tag hours [note]` and press Enter:
 
@@ -106,6 +107,55 @@ usual.
   an existing config on the next start (not with `--dry-run`). Set `url=` (empty) to turn Jira off.
 - `--demo` never contacts Jira. `--dry-run` still reads titles, since that's read-only.
 
+### Booking from your planning (^P) and your calendar (^O)
+
+Both open a list for the selected day. Each item shows what it will be booked on. Nothing is
+logged until you press a key:
+
+| key        | action                                                               |
+|------------|----------------------------------------------------------------------|
+| ⏎ (or y)   | book the selected item (missing choices are asked as usual)          |
+| n          | skip it                                                              |
+| e          | put it in the input line to change it first, e.g. the hours          |
+| ↑ / ↓      | move                                                                 |
+| esc        | close                                                                |
+
+**^P: planned in Simplicate.** Lists your assignments in Simplicate's capacity planner for the
+day, with the project, service and hour type from the planning. Hours already logged on the same
+project and service are subtracted, and fully logged assignments aren't shown. The note is
+`[TAG] <assignment name>`, with the tag you use for that project, else its project number. This
+uses Simplicate's API v3 (`planning.assignment.list`) with your normal login.
+
+**^O: meetings in Outlook.** Lists the day's meetings, except all-day, cancelled and declined
+ones, and ones you already booked or skipped. For each meeting:
+
+- **Matching:** a choice you told it to remember comes first, then a known tag in the subject
+  (`Acme standup` → `ACME`; `ABC-12 refinement` → ticket `ABC-12`).
+- **No match:** ⏎ opens the project search. After the meeting is logged, you're asked whether to
+  remember the project: for every occurrence of a recurring meeting, or for meetings with that
+  subject.
+- **Skipping (n):** skipping a recurring meeting asks whether to skip all its occurrences from
+  now on.
+- **Hours:** the meeting's length, in minutes. The note is `[TAG] <subject>`.
+
+These decisions are kept in `~/.config/timesheet-rs/calendar.json`. To undo one, remove its line
+from `remember` (remembered projects) or `skip` (skipped series), or delete the file. With
+`--dry-run` nothing is saved.
+
+**Outlook login:** OAuth in the browser with Microsoft, using the app *timesheet (terminal)*
+registered in Lab Digital's Entra tenant. Its ids are in `~/.timesheet`:
+
+```ini
+[outlook]
+tenant=43624807-9192-4a5b-bc2b-4fa819a44bd5
+client_id=02a2a938-07db-4322-a635-e6f30894be2e
+```
+
+They're added to an existing config on the next start (not with `--dry-run`). Set `client_id=`
+(empty) to turn the calendar off. The first ^O opens the browser; `timesheet --outlook-login`
+logs in from the shell instead and prints the link. Access is read-only (`Calendars.Read`). The
+login is kept in `~/.config/timesheet-rs/outlook-oauth.json` (mode 600); delete it to log out.
+
 ### Hours
 
 | input            | means                                    |
@@ -130,6 +180,8 @@ usual.
 | Ctrl+E                 | edit the selected entry (re-posts it, then removes the old one) |
 | Ctrl+D                 | delete the selected entry (asks first)     |
 | Ctrl+R                 | reload from Simplicate                     |
+| Ctrl+P                 | book what's planned for the day            |
+| Ctrl+O                 | book the day's Outlook meetings            |
 | F1                     | help                                       |
 | Esc / Ctrl+C           | cancel / quit                              |
 
