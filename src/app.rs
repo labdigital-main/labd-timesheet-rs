@@ -253,6 +253,8 @@ pub enum Mode {
     Ask(Ask),
     /// choosing the language: the highlighted option of [`language_options`]
     Language(usize),
+    /// asking how many hours: a tag (or project) was entered without them
+    Hours { tag: String, input: LineInput, error: Option<String> },
 }
 
 /// The languages to choose from: the system's, then each one.
@@ -433,6 +435,22 @@ impl App {
         self.toast(Level::Info, t!("toast.language", lang = language_label(choice)));
     }
 
+    /// The hours asked for: log the entry with them, or say what's wrong.
+    pub fn confirm_hours(&mut self, text: &str) {
+        let Mode::Hours { error, .. } = &mut self.mode else { return };
+        match parse_hours(text) {
+            Ok(_) => {
+                // `tag` -> `tag 1.30`: the line had no hours, so nothing follows the tag
+                let line = self.input.text();
+                let token = line.split_whitespace().next().unwrap_or_default().to_string();
+                self.input.set(&format!("{token} {}", text.trim()));
+                self.mode = Mode::Normal;
+                self.submit();
+            }
+            Err(e) => *error = Some(e),
+        }
+    }
+
     /// F3: choose the language (only when nothing else is going on).
     pub fn open_language(&mut self) {
         if self.draft.is_none() && matches!(self.mode, Mode::Normal) {
@@ -599,8 +617,11 @@ impl App {
                         (None, false) => self.toast(Level::Success, t!("toast.logged", what = what) + &note),
                         (None, true) => self.toast(Level::Success, t!("toast.dry_logged", what = what) + &note),
                     }
-                    self.input.clear();
-                    self.editing = None;
+                    // a booked suggestion leaves what's typed (or being edited) alone
+                    if d.suggestion.is_none() {
+                        self.input.clear();
+                        self.editing = None;
+                    }
                     // jump to the day we logged on and refresh it
                     self.date = d.date;
                     self.selected = None;
@@ -879,7 +900,8 @@ impl App {
         let Some(p) = self.parsed() else { return };
         let hours = match p.hours {
             None => {
-                self.toast(Level::Error, t!("toast.how_many_hours", tag = p.label(), example = p.label().to_lowercase()));
+                // ask for them
+                self.mode = Mode::Hours { tag: p.label().to_string(), input: LineInput::default(), error: None };
                 return;
             }
             Some(Err(e)) => {
@@ -1423,6 +1445,24 @@ impl App {
                 if !ctrl && !alt {
                     let a = a.clone();
                     self.on_key_ask(a, key.code);
+                }
+                return;
+            }
+            Mode::Hours { input, .. } => {
+                match key.code {
+                    KeyCode::Enter => {
+                        let text = input.text();
+                        self.confirm_hours(&text);
+                    }
+                    KeyCode::Esc => self.mode = Mode::Normal,
+                    KeyCode::Backspace => input.backspace(),
+                    KeyCode::Delete => input.delete(),
+                    KeyCode::Left => input.left(),
+                    KeyCode::Right => input.right(),
+                    KeyCode::Home => input.home(),
+                    KeyCode::End => input.end(),
+                    KeyCode::Char(c) if !ctrl && !alt => input.insert(c),
+                    _ => {}
                 }
                 return;
             }
@@ -2245,7 +2285,9 @@ mod tests {
         // messages from now on are Dutch
         h.typ("zzzz");
         h.key(KeyCode::Enter);
-        assert!(h.app.toast.as_ref().unwrap().text.contains("hoeveel uur"), "{:?}", h.app.toast);
+        assert!(matches!(h.app.mode, Mode::Hours { .. }));
+        assert!(t!("hours.title", tag = "X").starts_with("Hoeveel uur"));
+        h.key(KeyCode::Esc);
         // back to the system's language, with arrows and Enter
         h.app.input.clear();
         h.key(KeyCode::F(3));
@@ -2322,10 +2364,14 @@ mod tests {
         assert!(matches!(h.app.mode, Mode::Review));
         h.key(KeyCode::Char('n'));
         assert!(h.app.review.is_none());
-        assert_eq!(h.app.cal_memory.done.len(), 3, "booked and declined meetings aren't offered again");
+        assert_eq!(h.app.cal_memory.done.len(), 2, "booked meetings aren't offered again");
+        assert_eq!(h.app.cal_memory.skipped.len(), 1, "the declined one is remembered as skipped");
+        // only the skipped one is listed again (struck through), nothing to do
         ctrl(&mut h, 'o');
-        assert!(h.app.review.is_none());
-        assert!(h.app.toast.as_ref().unwrap().text.contains("3 already booked or skipped"));
+        let r = review(&h).clone();
+        assert_eq!(r.items.len(), 1);
+        assert_eq!(r.items[0].status, crate::review::Status::Skipped);
+        h.key(KeyCode::Esc);
 
         // the next day the series goes straight to the remembered project
         h.app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
@@ -2347,11 +2393,12 @@ mod tests {
         assert_eq!(h.app.cal_memory.skip["series:standup"], "Acme standup");
         assert_eq!(review(&h).selected, 1);
         h.key(KeyCode::Esc);
-        // other days don't offer it anymore
+        // other days list it as skipped (struck through), not to do
         h.app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
         h.pump();
         ctrl(&mut h, 'o');
-        assert!(review(&h).items.iter().all(|i| i.note != "Acme standup"));
+        let standup = review(&h).items.iter().find(|i| i.note == "Acme standup").unwrap().clone();
+        assert_eq!(standup.status, crate::review::Status::Skipped);
         // declining without skipping the series only declines this one
         h.key(KeyCode::Char('n'));
         assert!(matches!(&h.app.mode, Mode::Ask(Ask::SkipSeries { .. })));
@@ -2379,14 +2426,79 @@ mod tests {
     fn review_keeps_what_is_typed() {
         let mut h = Harness::new();
         h.typ("rensa 1 wip");
+        // the review opens whatever is typed …
         ctrl(&mut h, 'p');
-        assert!(h.app.review.is_none());
-        assert_eq!(h.app.input.text(), "rensa 1 wip");
+        assert!(h.app.review.is_some());
         // ^Y in a review doesn't book
-        h.key(KeyCode::Esc);
-        ctrl(&mut h, 'p');
         ctrl(&mut h, 'y');
         assert!(h.backend.posted.is_empty());
+        // … and booking from it leaves the typed text alone
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted.len(), 1);
+        assert_eq!(h.app.input.text(), "rensa 1 wip");
+    }
+
+    #[test]
+    fn asks_for_missing_hours() {
+        let mut h = Harness::new();
+        h.typ("rensa");
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Hours { .. }), "{:?}", h.app.mode);
+        assert!(h.backend.posted.is_empty());
+        // a wrong value is explained in the dialog
+        h.typ("abc");
+        h.key(KeyCode::Enter);
+        assert!(matches!(&h.app.mode, Mode::Hours { error: Some(_), .. }));
+        for _ in 0..3 {
+            h.key(KeyCode::Backspace);
+        }
+        h.typ("1.30");
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.backend.posted[0]["hours"], 1.5);
+        assert_eq!(h.backend.posted[0]["project_id"], "project:rensa");
+        // esc cancels without logging
+        h.typ("tech");
+        h.key(KeyCode::Enter);
+        h.key(KeyCode::Esc);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.backend.posted.len(), 1);
+        assert_eq!(h.app.input.text(), "tech");
+    }
+
+    #[test]
+    fn skipped_meetings_stay_listed_and_can_be_unskipped() {
+        let mut h = Harness::new();
+        h.app.cal_enabled = true;
+        ctrl(&mut h, 'o');
+        // skip the one-off meeting (the third)
+        h.app.review.as_mut().unwrap().selected = 2;
+        h.key(KeyCode::Char('n'));
+        h.key(KeyCode::Esc);
+        // next time it's listed, struck through (skipped), not hidden
+        ctrl(&mut h, 'o');
+        let r = review(&h).clone();
+        assert_eq!(r.items.len(), 3);
+        assert_eq!(r.items[2].status, crate::review::Status::Skipped);
+        assert_eq!(r.selected, 0, "starts at the first one still to do");
+        // unskip offers it again, and forgets the skip
+        h.app.review.as_mut().unwrap().selected = 2;
+        h.key(KeyCode::Char('u'));
+        assert_eq!(review(&h).items[2].status, crate::review::Status::Open);
+        assert!(h.app.cal_memory.skipped.is_empty());
+
+        // a skipped series: unskip brings the whole series back
+        h.app.review.as_mut().unwrap().selected = 0;
+        h.key(KeyCode::Char('n'));
+        h.key(KeyCode::Char('y'));
+        assert!(h.app.cal_memory.skip.contains_key("series:standup"));
+        h.key(KeyCode::Esc);
+        ctrl(&mut h, 'o');
+        assert_eq!(review(&h).items[0].status, crate::review::Status::Skipped);
+        h.app.review.as_mut().unwrap().selected = 0;
+        h.key(KeyCode::Char('u'));
+        assert!(!h.app.cal_memory.skip.contains_key("series:standup"));
+        assert_eq!(review(&h).items[0].status, crate::review::Status::Open);
     }
 
     #[test]

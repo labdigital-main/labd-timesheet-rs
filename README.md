@@ -1,7 +1,11 @@
-# timesheet-rs
+# Lazy — Log Automatically, Zero Yawns
 
-A fast terminal UI for logging hours in Simplicate. It is a Rust/ratatui rewrite of
-[labd-timesheet](https://github.com/labdigital-main/labd-timesheet) and reads the same `~/.timesheet` config.
+**Lazy** logs your hours in Simplicate: in a window, or in the terminal. It books from your planning
+and your Outlook calendar, and shows Jira ticket titles. It is a Rust rewrite of
+[labd-timesheet](https://github.com/labdigital-main/labd-timesheet) and reads the same
+`~/.timesheet` config.
+
+The command is still `timesheet`. On a Mac the app is **Lazy**, in Applications.
 
 ```
  ◷ timesheet   Jane Doe                         Thursday 12 November 2026  today
@@ -25,7 +29,7 @@ Download from this repository's GitHub Releases page.
 
 ### macOS
 
-Download `Timesheet-X.Y.Z.pkg` and double-click it. The installer puts **Timesheet** in
+Download `Lazy-X.Y.Z.pkg` and double-click it. The installer puts **Lazy** in
 Applications and the `timesheet` command in `/usr/local/bin`, for the terminal UI. One package works
 on Apple silicon and Intel Macs, macOS 10.13 and newer.
 
@@ -33,10 +37,10 @@ The installer isn't signed by Apple yet, so the first time macOS says it can't c
 
 1. Click **Done** (not "Move to Trash").
 2. Open **System Settings → Privacy & Security**, scroll down to the message about
-   `Timesheet-X.Y.Z.pkg`, and click **Open Anyway**.
+   `Lazy-X.Y.Z.pkg`, and click **Open Anyway**.
 3. Confirm, and the installer starts. Updates install the same way.
 
-To uninstall, delete Timesheet from Applications and run `sudo rm /usr/local/bin/timesheet`.
+To uninstall, delete Lazy from Applications and run `sudo rm /usr/local/bin/timesheet`.
 
 ### Linux
 
@@ -48,7 +52,7 @@ Download the archive for your machine, unpack it, and put `timesheet` on your `P
 | Ubuntu 20.04+ / Linux, x86_64    | `timesheet-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
 | Ubuntu 20.04+ / Linux, arm64     | `timesheet-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` |
 
-Then run `timesheet --install-desktop` once to add Timesheet, with its icon, to your desktop's
+Then run `timesheet --install-desktop` once to add Lazy, with its icon, to your desktop's
 application menu.
 
 The Linux binaries link only glibc's core libraries (built against glibc 2.31) and need nothing
@@ -81,6 +85,8 @@ Type `tag hours [note]` and press Enter:
     bmr 1                  # without a note, the previous note for the tag is reused
 
 The line underneath shows what an entry will be logged as before you press Enter.
+
+A tag (or a project picked from the suggestions) without hours asks for them in a small dialog.
 
 ### Completion
 
@@ -147,6 +153,14 @@ calendar, and the week panel are in both.
   started without a terminal. The login link can be opened again or copied from the window.
 - **Light and dark:** the window follows the system setting. `TIMESHEET_THEME=light` or `dark`
   overrides it.
+- **Lab Digital style:**
+  - **Fonts:** Archivo, Lab Digital's body font (SIL Open Font License, see
+    `packaging/fonts/Archivo-OFL.txt`).
+  - **Colours:** deep purple and the signature green: a purple background in dark mode, and white
+    with purple text in light mode. Selections are green with purple text. All colours are tested
+    for contrast.
+- **Input field:** suggestions open in a dropdown above it. Tab takes the highlighted suggestion,
+  and ↑/↓ move through them. Esc closes the dropdown, and then clears the field.
 - **Keyboard:** everything works from the keyboard. Tab and Shift+Tab move between controls, and
   the terminal UI's shortcuts work with Cmd on macOS and Ctrl elsewhere (Cmd+P/Ctrl+P planned,
   Cmd+O/Ctrl+O calendar, Cmd+T/Ctrl+T today, Page Up/Down for days, F1 help, F2 week panel).
@@ -159,13 +173,13 @@ calendar, and the week panel are in both.
 
 ### Languages
 
-Timesheet speaks English, Dutch, German, French and Spanish.
+Lazy speaks English, Dutch, German, French and Spanish.
 
 - **Default:** it follows the system's language: `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` or `LANG`,
   else the system's preferred languages (on a Mac, System Settings → Language & Region). It uses
   the first supported one, else English.
-- **Switching:** in the window, use the **Language** menu at the top. It's also on the setup and
-  login screens. F3 works in both the window and the terminal. Every language is listed in its own
+- **Switching:** in the window, use the **Language** menu at the top, which shows each language's
+  flag. It's also on the setup and login screens. F3 works in both the window and the terminal. Every language is listed in its own
   name, with **System (…)** first to follow the system again.
 - **Remembered:** the choice is kept in `~/.config/timesheet-rs/settings.json`, but not with
   `--dry-run` or `--demo`.
@@ -212,8 +226,8 @@ project and service are subtracted, and fully logged assignments aren't shown. T
 `[TAG] <assignment name>`, with the tag you use for that project, else its project number. This
 uses Simplicate's API v3 (`planning.assignment.list`) with your normal login.
 
-**^O: meetings in Outlook.** Lists the day's meetings, except all-day, cancelled and declined
-ones, and ones you already booked or skipped. For each meeting:
+**^O: meetings in Outlook.** Lists the day's meetings, except all-day, cancelled, declined,
+out-of-office and private ones, and ones you already booked. For each meeting:
 
 - **Matching:** a choice you told it to remember comes first, then a known tag in the subject
   (`Acme standup` → `ACME`; `ABC-12 refinement` → ticket `ABC-12`).
@@ -221,7 +235,8 @@ ones, and ones you already booked or skipped. For each meeting:
   remember the project: for every occurrence of a recurring meeting, or for meetings with that
   subject.
 - **Skipping (n):** skipping a recurring meeting asks whether to skip all its occurrences from
-  now on.
+  now on. Skipped meetings stay in the list, struck through. **Unskip** (`u`) offers one again, and
+  for a skipped series it offers the whole series again.
 - **Hours:** the meeting's length, in minutes. The note is `[TAG] <subject>`.
 
 These decisions are kept in `~/.config/timesheet-rs/calendar.json`. To undo one, remove its line
@@ -284,8 +299,9 @@ login with Simplicate and writes the file (mode 600) with
 `url=https://labdigital.simplicate.nl/api/v2` and empty `project_aliases` and `project_numbers` sections.
 An existing `[simplicate.tickets]` section (from the python tool) is still read.
 
-**Who you are comes from Simplicate.** Timesheet doesn't need your name. It asks Simplicate's MCP
-server which employee is behind the login, and shows the name Simplicate has.
+**Who you are comes from Simplicate.** Lazy doesn't need your name. It asks Simplicate's MCP
+server which employee is behind the login, and shows that person's full name from Simplicate,
+including any prefix such as "van de".
 
 - **API key:** needs "MCP usage" enabled in Simplicate (Settings → API keys) for this to work.
 - **Older configs:** a `user=` line is no longer needed. It's only used when the API key can't

@@ -111,11 +111,7 @@ impl App {
             self.toast(Level::Info, t!("toast.still_connecting"));
             return;
         }
-        // the input line is used for booking: don't throw away what's typed there
-        if !self.input.is_empty() || self.editing.is_some() {
-            self.toast(Level::Info, t!("toast.clear_input_first"));
-            return;
-        }
+        // whatever is typed in the input line stays there: booking doesn't use it
         // always read afresh: plans and meetings change during the day
         let date = self.date;
         match source {
@@ -174,7 +170,9 @@ impl App {
             self.toast(Level::Info, msg);
             return;
         }
-        self.review = Some(Review { source, date, items, selected: 0 });
+        // start at the first one still to do (skipped ones are listed too)
+        let selected = items.iter().position(|i| i.status == Status::Open).unwrap_or(0);
+        self.review = Some(Review { source, date, items, selected });
         self.mode = Mode::Review;
     }
 
@@ -266,10 +264,11 @@ impl App {
         let mut out = Vec::new();
         let mut already = 0;
         for e in self.meetings.get(&date).into_iter().flatten().filter(|e| e.bookable()) {
-            if self.cal_memory.handled(e) {
+            if self.cal_memory.booked(e) {
                 already += 1;
                 continue;
             }
+            let skipped = self.cal_memory.is_skipped(e);
             let hours = e.hours_on(date);
             if hours <= 0.0 {
                 continue;
@@ -304,7 +303,7 @@ impl App {
                 project: None,
                 note: e.subject.clone(),
                 detail,
-                status: Status::Open,
+                status: if skipped { Status::Skipped } else { Status::Open },
             });
         }
         (out, already)
@@ -324,6 +323,7 @@ impl App {
             KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('b') => self.book_selected(),
             KeyCode::Char('n') | KeyCode::Char('s') | KeyCode::Delete => self.skip_selected(),
             KeyCode::Char('e') => self.edit_selected(),
+            KeyCode::Char('u') => self.unskip_selected(),
             KeyCode::Esc | KeyCode::Char('q') => self.close_review(),
             _ => {}
         }
@@ -400,7 +400,7 @@ impl App {
         self.review.as_mut().unwrap().items[idx].status = Status::Skipped;
         if let Origin::Meeting(e) = &s.origin {
             let date = self.review.as_ref().unwrap().date;
-            self.cal_memory.done.insert(e.id.clone(), date);
+            self.cal_memory.skipped.insert(e.id.clone(), date);
             self.save_cal_memory();
             if e.series.is_some() {
                 self.mode = Mode::Ask(Ask::SkipSeries { key: e.key(), subject: e.subject.clone() });
@@ -408,6 +408,32 @@ impl App {
             }
         }
         self.back_to_review();
+    }
+
+    /// Offer a skipped suggestion again (for a meeting: also its series, if skipped).
+    pub fn unskip_selected(&mut self) {
+        let Some(r) = self.review.as_mut() else { return };
+        let idx = r.selected;
+        let Some(it) = r.items.get_mut(idx).filter(|it| it.status == Status::Skipped) else { return };
+        it.status = Status::Open;
+        let Origin::Meeting(e) = it.origin.clone() else { return };
+        self.cal_memory.skipped.remove(&e.id);
+        if self.cal_memory.skip.remove(&e.key()).is_some() {
+            // the whole series is offered again (except occurrences skipped one by one)
+            if let Some(r) = self.review.as_mut() {
+                for it in r.items.iter_mut() {
+                    if let Origin::Meeting(o) = &it.origin
+                        && o.key() == e.key()
+                        && !self.cal_memory.skipped.contains_key(&o.id)
+                        && it.status == Status::Skipped
+                    {
+                        it.status = Status::Open;
+                    }
+                }
+            }
+            self.toast(Level::Info, t!("toast.series_unskipped", subject = e.subject));
+        }
+        self.save_cal_memory();
     }
 
     /// Put the suggestion in the input line to change it before logging.

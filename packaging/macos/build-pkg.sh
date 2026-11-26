@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the macOS installer: Timesheet.app (one universal binary for Apple
+# Build the macOS installer for Lazy (Log Automatically, Zero Yawns): Lazy.app (one universal binary for Apple
 # silicon and Intel) in /Applications, and the `timesheet` command in
 # /usr/local/bin. Uses only Apple's own tools (lipo, sips, iconutil, codesign,
 # pkgbuild, productbuild).
@@ -24,7 +24,7 @@ trap 'rm -rf "$work"' EXIT
 # the payload holds only the app: shared folders (/Applications, /usr/local/bin)
 # are never part of it, so their owner and permissions are left alone
 root=$work/root
-app=$root/Timesheet.app
+app=$root/Lazy.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out"
 
 # one binary for every architecture given
@@ -33,13 +33,13 @@ chmod 755 "$app/Contents/MacOS/timesheet"
 lipo -info "$app/Contents/MacOS/timesheet"
 
 # icon: every size macOS wants, from the 1024px PNG
-iconset=$work/Timesheet.iconset
+iconset=$work/Lazy.iconset
 mkdir "$iconset"
 for s in 16 32 128 256 512; do
   sips -z "$s" "$s" "$icon" --out "$iconset/icon_${s}x${s}.png" >/dev/null
   sips -z $((s * 2)) $((s * 2)) "$icon" --out "$iconset/icon_${s}x${s}@2x.png" >/dev/null
 done
-iconutil -c icns "$iconset" -o "$app/Contents/Resources/Timesheet.icns"
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/Lazy.icns"
 
 # oldest macOS the binaries support: 11 when Apple silicon only, else 10.13
 min_os=10.13
@@ -51,12 +51,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleDisplayName</key><string>Timesheet</string>
+  <key>CFBundleDisplayName</key><string>Lazy</string>
   <key>CFBundleExecutable</key><string>timesheet</string>
-  <key>CFBundleIconFile</key><string>Timesheet</string>
+  <key>CFBundleIconFile</key><string>Lazy</string>
   <key>CFBundleIdentifier</key><string>$id</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>Timesheet</string>
+  <key>CFBundleName</key><string>Lazy</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
@@ -91,11 +91,11 @@ for a in $(lipo -archs "$app/Contents/MacOS/timesheet"); do
 done
 plutil -p "$work/requirements.plist"
 productbuild --synthesize --product "$work/requirements.plist" --package "$work/timesheet.pkg" "$work/distribution.xml"
-sed -i '' -e "s|<installer-gui-script minSpecVersion=\"[0-9]*\">|&<title>Timesheet $version</title>|" "$work/distribution.xml"
+sed -i '' -e "s|<installer-gui-script minSpecVersion=\"[0-9]*\">|&<title>Lazy $version</title>|" "$work/distribution.xml"
 grep -q '<title>' "$work/distribution.xml" || { echo "could not add the title to distribution.xml" >&2; exit 1; }
 grep -q "$min_os" "$work/distribution.xml" || { echo "the minimum macOS is missing from distribution.xml" >&2; exit 1; }
 cat "$work/distribution.xml"
-pkg=$out/Timesheet-$version.pkg
+pkg=$out/Lazy-$version.pkg
 productbuild --distribution "$work/distribution.xml" --package-path "$work" "$pkg"
 pkgutil --payload-files "$pkg"
 echo "built $pkg"

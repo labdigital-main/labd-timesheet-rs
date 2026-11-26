@@ -213,6 +213,16 @@ pub fn parse_planning(v: &Value, from: NaiveDate, to: NaiveDate, employee_id: &s
         .collect()
 }
 
+/// A Simplicate person's name: `full_name`, else first name, prefix and family name.
+pub fn person_name(p: &Value) -> Option<String> {
+    let field = |k: &str| p[k].as_str().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(full) = field("full_name") {
+        return Some(full.to_string());
+    }
+    let parts: Vec<&str> = ["first_name", "family_name_prefix", "family_name"].iter().filter_map(|k| field(k)).collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// The POST body, identical to the python implementation.
 #[allow(clippy::too_many_arguments)]
 pub fn hours_payload(
@@ -333,14 +343,19 @@ impl HttpBackend {
         };
         let url = crate::mcp::simplicate_url(&self.cfg.url)?;
         let (id, name) = crate::mcp::identify_employee(&self.http, &url, &bearer)?;
-        let name = match name {
-            Some(n) => n,
-            None => {
-                let v = self.send(reqwest::Method::GET, &format!("/hrm/employee/{id}"), &|rb| rb)?;
-                v["data"]["name"].as_str().unwrap_or_default().to_string()
-            }
-        };
+        // the person's full name: the employee's `name` (and so the MCP answer) can
+        // lack the family-name prefix ("Wouter Kamp" for "Wouter van de Kamp")
+        let name = self.full_name(&id).ok().flatten().or(name).unwrap_or_default();
         Ok(Employee { id, name })
+    }
+
+    /// The full name of the person behind an employee (with "van", "de", …).
+    fn full_name(&self, employee_id: &str) -> Result<Option<String>> {
+        let e = self.send(reqwest::Method::GET, &format!("/hrm/employee/{employee_id}"), &|rb| rb)?;
+        let from_employee = e["data"]["name"].as_str().filter(|n| !n.trim().is_empty()).map(String::from);
+        let Some(person) = e["data"]["person_id"].as_str().filter(|p| !p.is_empty()) else { return Ok(from_employee) };
+        let p = self.send(reqwest::Method::GET, &format!("/crm/person/{person}"), &|rb| rb)?;
+        Ok(person_name(&p["data"]).or(from_employee))
     }
 
     /// With `auth=oauth`: no usable login (after trying a refresh).
@@ -745,6 +760,17 @@ impl Backend for FakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn person_names_keep_the_prefix() {
+        let p = json!({"first_name": "Wouter", "family_name_prefix": "van de", "family_name": "Kamp", "full_name": "Wouter van de Kamp"});
+        assert_eq!(person_name(&p).as_deref(), Some("Wouter van de Kamp"));
+        let p = json!({"first_name": "Wouter", "family_name_prefix": "van de", "family_name": "Kamp"});
+        assert_eq!(person_name(&p).as_deref(), Some("Wouter van de Kamp"));
+        let p = json!({"first_name": "Jane", "family_name_prefix": "", "family_name": "Doe", "full_name": " "});
+        assert_eq!(person_name(&p).as_deref(), Some("Jane Doe"));
+        assert_eq!(person_name(&json!({})), None);
+    }
 
     #[test]
     fn parses_planned_assignments() {
