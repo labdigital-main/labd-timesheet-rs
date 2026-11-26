@@ -1,0 +1,89 @@
+# Builds the macOS installer on pull requests that touch the packaging (or the
+# window), installs it on the runner and checks the app and the command work.
+# The .pkg and a screenshot of the app are kept as artifacts to try out.
+name: macOS package
+
+on:
+  pull_request:
+    paths:
+      - packaging/**
+      - .github/workflows/package-macos.yml
+      - src/main.rs
+      - src/gui.rs
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  RUST_VERSION: 1.95.0
+
+jobs:
+  package:
+    name: Build, install and open the .pkg
+    runs-on: macos-26
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default "$RUST_VERSION"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: pkg-macos-rust-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: pkg-macos-rust-${{ env.RUST_VERSION }}-
+      - name: Build for Apple silicon and Intel
+        run: |
+          MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --locked --release --target aarch64-apple-darwin
+          MACOSX_DEPLOYMENT_TARGET=10.13 cargo build --locked --release --target x86_64-apple-darwin
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          packaging/macos/build-pkg.sh "$version" dist \
+            target/aarch64-apple-darwin/release/timesheet target/x86_64-apple-darwin/release/timesheet
+      - name: Install it
+        run: |
+          # shared folders must keep their owner and permissions; /usr/local/bin is
+          # user-owned on Homebrew Macs, so make it so here
+          sudo mkdir -p /usr/local/bin
+          sudo chown "$(id -un)" /usr/local/bin
+          before=$(stat -f '%N %Su:%Sg %Sp' /Applications /usr/local /usr/local/bin)
+          sudo installer -pkg dist/Timesheet-*.pkg -target /
+          after=$(stat -f '%N %Su:%Sg %Sp' /Applications /usr/local /usr/local/bin)
+          echo "$after"
+          [ "$before" = "$after" ] || { echo "the installer changed shared folders:"; echo "before: $before"; exit 1; }
+          test -x /Applications/Timesheet.app/Contents/MacOS/timesheet
+          codesign --verify --strict --verbose=2 /Applications/Timesheet.app
+          lipo -archs /Applications/Timesheet.app/Contents/MacOS/timesheet | tee /dev/stderr | grep -q x86_64
+          lipo -archs /Applications/Timesheet.app/Contents/MacOS/timesheet | grep -q arm64
+          # the terminal command
+          ls -l /usr/local/bin/timesheet
+          /usr/local/bin/timesheet --version
+          /usr/local/bin/timesheet --help | head -5
+      - name: Open the app (as Finder does)
+        run: |
+          # no ~/.timesheet on the runner: the window shows the first-run setup
+          open -a /Applications/Timesheet.app
+          sleep 15
+          pgrep -fl "Timesheet.app/Contents/MacOS/timesheet" || { echo "the app didn't stay open"; log show --last 2m --predicate 'process == "timesheet"' | tail -40; exit 1; }
+          mkdir -p shots
+          screencapture -x shots/timesheet-app.png || true
+          pkill -f "Timesheet.app/Contents/MacOS/timesheet" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Timesheet-pkg
+          path: |
+            dist/*.pkg
+            shots/*.png
+          retention-days: 14
+          if-no-files-found: error

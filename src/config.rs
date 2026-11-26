@@ -12,6 +12,8 @@ const NUMBERS_SECTION: &str = "simplicate.project_numbers";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
+    /// `user=`: no longer needed (Simplicate says who is logged in); still read
+    /// from older configs, as a fallback for API keys that can't tell
     pub user: String,
     pub url: String,
     pub key: String,
@@ -174,7 +176,7 @@ impl Config {
                 .map(|(_, v)| v.clone()),
             path: None,
         };
-        let mut required = vec![("user", &cfg.user), ("url", &cfg.url)];
+        let mut required = vec![("url", &cfg.url)];
         if !cfg.oauth {
             required.extend([("key", &cfg.key), ("secret", &cfg.secret)]);
         }
@@ -263,13 +265,13 @@ pub enum Auth<'a> {
 }
 
 /// Contents of a fresh `~/.timesheet`.
-pub fn initial_config(user: &str, url: &str, auth: Auth) -> String {
+pub fn initial_config(url: &str, auth: Auth) -> String {
     let creds = match auth {
         Auth::OAuth => "auth=oauth\n".to_string(),
         Auth::Key { key, secret } => format!("key={key}\nsecret={secret}\n"),
     };
     format!(
-        "[simplicate]\nuser={user}\nurl={url}\n{creds}\n\
+        "[simplicate]\nurl={url}\n{creds}\n\
          [simplicate.project_aliases]\n\n\
          [simplicate.project_numbers]\n\n\
          [jira]\nurl={}\n\n\
@@ -303,7 +305,7 @@ mod tests {
 
     #[test]
     fn initial_config_parses() {
-        let text = initial_config("Jane Doe", DEFAULT_URL, Auth::Key { key: "k", secret: "s" });
+        let text = initial_config(DEFAULT_URL, Auth::Key { key: "k", secret: "s" });
         let cfg = Config::parse(&text).unwrap();
         assert_eq!(cfg.url, DEFAULT_URL);
         assert!(cfg.project_numbers.is_empty());
@@ -316,7 +318,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("timesheet-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("timesheet");
-        std::fs::write(&path, initial_config("J", DEFAULT_URL, Auth::Key { key: "k", secret: "s" })).unwrap();
+        std::fs::write(&path, initial_config(DEFAULT_URL, Auth::Key { key: "k", secret: "s" })).unwrap();
         let mut cfg = Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         cfg.path = Some(path.clone());
         cfg.set_project_number("web", "400-001").unwrap();
@@ -356,7 +358,7 @@ mod tests {
 
     #[test]
     fn oauth_needs_no_key() {
-        let cfg = Config::parse(&initial_config("Jane Doe", DEFAULT_URL, Auth::OAuth)).unwrap();
+        let cfg = Config::parse(&initial_config(DEFAULT_URL, Auth::OAuth)).unwrap();
         assert!(cfg.oauth);
         assert!(cfg.key.is_empty() && cfg.secret.is_empty());
         assert!(!Config::parse("[simplicate]\nuser=x\nurl=https://x\nkey=k\nsecret=s\n").unwrap().oauth);
@@ -364,7 +366,7 @@ mod tests {
 
     #[test]
     fn jira_url_default_and_off() {
-        let fresh = Config::parse(&initial_config("J", DEFAULT_URL, Auth::OAuth)).unwrap();
+        let fresh = Config::parse(&initial_config(DEFAULT_URL, Auth::OAuth)).unwrap();
         assert_eq!(fresh.jira_url.as_deref(), Some(crate::jira::DEFAULT_URL));
         let base = "[simplicate]\nuser=x\nurl=https://x\nauth=oauth\n";
         let missing = Config::parse(base).unwrap();
@@ -378,7 +380,7 @@ mod tests {
 
     #[test]
     fn outlook_defaults_and_off() {
-        let fresh = Config::parse(&initial_config("J", DEFAULT_URL, Auth::OAuth)).unwrap();
+        let fresh = Config::parse(&initial_config(DEFAULT_URL, Auth::OAuth)).unwrap();
         assert_eq!(fresh.outlook(), Some((crate::calendar::DEFAULT_TENANT, crate::calendar::DEFAULT_CLIENT_ID)));
         let base = "[simplicate]\nuser=x\nurl=https://x\nauth=oauth\n";
         assert_eq!(Config::parse(base).unwrap().outlook(), Some((crate::calendar::DEFAULT_TENANT, crate::calendar::DEFAULT_CLIENT_ID)));

@@ -189,9 +189,47 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  macos-pkg:
+    name: macOS installer
+    needs: [check, build]
+    permissions:
+      contents: read
+    runs-on: macos-26
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-apple-darwin"
+          path: archives
+          merge-multiple: true
+      - name: Build the .pkg (universal Timesheet.app + the timesheet command)
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            mkdir -p "bin/$t"
+            tar -xzf "archives/timesheet-v$VERSION-$t.tar.gz" -C "bin/$t" --strip-components 1
+          done
+          packaging/macos/build-pkg.sh "$VERSION" dist bin/aarch64-apple-darwin/timesheet bin/x86_64-apple-darwin/timesheet
+          cd dist && shasum -a 256 "Timesheet-$VERSION.pkg" > "Timesheet-$VERSION.pkg.sha256"
+      - name: Check it installs
+        run: |
+          sudo installer -pkg "dist/Timesheet-$VERSION.pkg" -target /
+          /usr/local/bin/timesheet --version | grep -q "$VERSION"
+          codesign --verify --strict /Applications/Timesheet.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-pkg
+          path: |
+            dist/*.pkg
+            dist/*.sha256
+          if-no-files-found: error
+
   release:
     name: Publish v${{ needs.check.outputs.version }}
-    needs: [check, build]
+    needs: [check, build, macos-pkg]
     permissions:
       contents: write
     runs-on: ubuntu-24.04

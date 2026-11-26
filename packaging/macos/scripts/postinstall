@@ -1,0 +1,8 @@
+#!/bin/sh
+# The `timesheet` terminal command, pointing into the app. Only the link is
+# written: /usr/local/bin is created if missing, but an existing one keeps its
+# owner and permissions.
+set -e
+mkdir -p /usr/local/bin
+ln -sfn /Applications/Timesheet.app/Contents/MacOS/timesheet /usr/local/bin/timesheet
+exit 0

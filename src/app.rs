@@ -1770,7 +1770,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("timesheet-app-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("timesheet");
-        std::fs::write(&path, crate::config::initial_config("J", crate::config::DEFAULT_URL, crate::config::Auth::Key { key: "k", secret: "s" })).unwrap();
+        std::fs::write(&path, crate::config::initial_config(crate::config::DEFAULT_URL, crate::config::Auth::Key { key: "k", secret: "s" })).unwrap();
         let mut h = Harness::new();
         h.app.cfg.path = Some(path.clone());
         // wrong pick first
@@ -1971,7 +1971,7 @@ mod tests {
     fn post_failure_forgets_tag() {
         struct Failing(FakeBackend);
         impl crate::api::Backend for Failing {
-            fn employee(&mut self, n: &str) -> anyhow::Result<Employee> { self.0.employee(n) }
+            fn current_employee(&mut self) -> anyhow::Result<Employee> { self.0.current_employee() }
             fn projects(&mut self, q: &crate::api::Query) -> anyhow::Result<Vec<Project>> { self.0.projects(q) }
             fn services(&mut self, q: &crate::api::Query) -> anyhow::Result<Vec<Service>> { self.0.services(q) }
             fn hours(&mut self, e: &str, f: NaiveDate, t: NaiveDate) -> anyhow::Result<Vec<Hour>> { self.0.hours(e, f, t) }

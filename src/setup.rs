@@ -20,17 +20,17 @@ use unicode_width::UnicodeWidthStr;
 
 const ACCENT: Color = Color::Cyan;
 const DIM: Color = Color::DarkGray;
-const LABELS: [&str; 3] = ["Your name", "API key", "API secret"];
-const HINTS: [&str; 3] = [
-    "your full name, exactly as shown in Simplicate",
-    "the API key of your Simplicate account",
+const LABELS: [&str; 2] = ["API key", "API secret"];
+const HINTS: [&str; 2] = [
+    "the API key of your Simplicate account (with \"MCP usage\" enabled)",
     "the API secret that belongs to the key",
 ];
 const LABEL_W: usize = 14;
 
 #[derive(Default)]
 pub struct Form {
-    pub fields: [LineInput; 3],
+    /// API key and secret (when `use_key`)
+    pub fields: [LineInput; 2],
     pub focus: usize,
     pub error: Option<String>,
     pub checking: bool,
@@ -41,20 +41,20 @@ pub struct Form {
 }
 
 impl Form {
-    fn values(&self) -> [String; 3] {
+    fn values(&self) -> [String; 2] {
         self.fields.clone().map(|f| f.text().trim().to_string())
     }
-    /// Fields in use: just the name for the browser login.
+    /// Fields in use: none for the browser login.
     fn count(&self) -> usize {
-        if self.use_key { 3 } else { 1 }
+        if self.use_key { 2 } else { 0 }
     }
     fn complete(&self) -> bool {
         self.values().iter().take(self.count()).all(|v| !v.is_empty())
     }
     fn next_empty(&self) -> usize {
         let v = self.values();
-        let n = self.count();
-        (1..=n).map(|d| (self.focus + d) % n).find(|&i| v[i].is_empty()).unwrap_or(self.focus)
+        let n = self.count().max(1);
+        (1..=n).map(|d| (self.focus + d) % n).find(|&i| v.get(i).is_some_and(String::is_empty)).unwrap_or(self.focus)
     }
 }
 
@@ -119,10 +119,10 @@ pub fn run(terminal: &mut DefaultTerminal, path: &Path) -> Result<Option<Config>
                 form.error = None;
             }
             KeyCode::Char('s') if ctrl && form.use_key && form.complete() => {
-                return save(&form, path, None).map(Some);
+                return save(&form, path).map(Some);
             }
-            KeyCode::Tab | KeyCode::Down => form.focus = (form.focus + 1) % n,
-            KeyCode::BackTab | KeyCode::Up => form.focus = (form.focus + n - 1) % n,
+            KeyCode::Tab | KeyCode::Down if n > 0 => form.focus = (form.focus + 1) % n,
+            KeyCode::BackTab | KeyCode::Up if n > 0 => form.focus = (form.focus + n - 1) % n,
             KeyCode::Enter if !form.complete() => form.focus = form.next_empty(),
             KeyCode::Enter if form.use_key => {
                 if let Some(cfg) = verify_and_save(terminal, &mut form, path)? {
@@ -131,7 +131,7 @@ pub fn run(terminal: &mut DefaultTerminal, path: &Path) -> Result<Option<Config>
             }
             KeyCode::Enter => {
                 form.error = None;
-                // already logged in (e.g. a retry after a wrong name): just check
+                // already logged in (e.g. a retry): just check
                 match ensure_login(&mut form) {
                     Ok(true) => {
                         if let Some(cfg) = verify_and_save(terminal, &mut form, path)? {
@@ -147,6 +147,8 @@ pub fn run(terminal: &mut DefaultTerminal, path: &Path) -> Result<Option<Config>
                     Err(e) => form.error = Some(format!("{e:#}")),
                 }
             }
+            // the browser login has no fields to type in
+            _ if n == 0 => {}
             KeyCode::Backspace => form.fields[focus].backspace(),
             KeyCode::Delete => form.fields[focus].delete(),
             KeyCode::Left => form.fields[focus].left(),
@@ -234,7 +236,7 @@ fn verify_and_save(terminal: &mut DefaultTerminal, form: &mut Form, path: &Path)
     terminal.draw(|f| draw(f, form, path))?;
     form.checking = false;
     match check(form) {
-        Ok(name) => save(form, path, Some(&name)).map(Some),
+        Ok(_) => save(form, path).map(Some),
         Err(e) => {
             form.error = Some(e);
             Ok(None)
@@ -243,26 +245,26 @@ fn verify_and_save(terminal: &mut DefaultTerminal, form: &mut Form, path: &Path)
 }
 
 fn cfg_from(form: &Form) -> Config {
-    let [user, key, secret] = form.values();
+    let [key, secret] = form.values();
     if form.use_key {
-        Config { user, url: DEFAULT_URL.into(), key, secret, ..Default::default() }
+        Config { url: DEFAULT_URL.into(), key, secret, ..Default::default() }
     } else {
-        Config { user, url: DEFAULT_URL.into(), oauth: true, ..Default::default() }
+        Config { url: DEFAULT_URL.into(), oauth: true, ..Default::default() }
     }
 }
 
-/// Verify the credentials; returns the employee name as Simplicate knows it.
+/// Verify the credentials; returns who they belong to, as Simplicate knows it.
 pub(crate) fn check(form: &Form) -> Result<String, String> {
     let cfg = cfg_from(form);
     let mut b = HttpBackend::new(cfg.clone(), true).map_err(|e| e.to_string())?;
-    match b.employee(&cfg.user) {
-        Ok(e) => Ok(if e.name.is_empty() { cfg.user } else { e.name }),
+    match b.current_employee() {
+        Ok(e) => Ok(e.name),
         Err(e) => {
             let msg = format!("{e:#}");
-            Err(if msg.contains("401") || msg.contains("403") {
+            Err(if msg.contains("MCP usage") {
+                msg
+            } else if msg.contains("401") || msg.contains("403") {
                 if form.use_key { "Simplicate rejected the API key/secret".into() } else { "Simplicate rejected the login".into() }
-            } else if msg.contains("no simplicate employee") {
-                format!("no employee named “{}” in Simplicate — use your full name", cfg.user)
             } else {
                 format!("could not reach Simplicate: {msg}")
             })
@@ -270,13 +272,10 @@ pub(crate) fn check(form: &Form) -> Result<String, String> {
     }
 }
 
-pub(crate) fn save(form: &Form, path: &Path, verified_name: Option<&str>) -> Result<Config> {
-    let mut cfg = cfg_from(form);
-    if let Some(n) = verified_name {
-        cfg.user = n.to_string();
-    }
+pub(crate) fn save(form: &Form, path: &Path) -> Result<Config> {
+    let cfg = cfg_from(form);
     let auth = if cfg.oauth { Auth::OAuth } else { Auth::Key { key: &cfg.key, secret: &cfg.secret } };
-    let text = config::initial_config(&cfg.user, &cfg.url, auth);
+    let text = config::initial_config(&cfg.url, auth);
     std::fs::write(path, text)?;
     #[cfg(unix)]
     {
@@ -321,7 +320,7 @@ fn draw(f: &mut ratatui::Frame, form: &Form, path: &Path) {
     let values = form.values();
     for i in 0..form.count() {
         let text = form.fields[i].text();
-        let shown = if i == 2 { "•".repeat(text.chars().count()) } else { text };
+        let shown = if i == 1 { "•".repeat(text.chars().count()) } else { text };
         let mark = if values[i].is_empty() { Span::raw("") } else { Span::styled("  ✓", Style::new().fg(Color::Green)) };
         lines.push(Line::from(vec![label(LABELS[i], form.focus == i && form.pending.is_none()), Span::raw(shown), mark]));
     }
@@ -332,7 +331,8 @@ fn draw(f: &mut ratatui::Frame, form: &Form, path: &Path) {
         ]));
     }
     lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(HINTS[form.focus], Style::new().fg(DIM))));
+    let hint = if form.use_key { HINTS[form.focus.min(1)] } else { "who you are comes from your Simplicate login" };
+    lines.push(Line::from(Span::styled(hint, Style::new().fg(DIM))));
     lines.push(Line::raw(""));
     lines.push(match (&form.pending, &form.error, form.checking) {
         (Some(_), _, _) => Line::from(Span::styled("waiting for you to log in in the browser…", Style::new().fg(ACCENT))),
@@ -370,10 +370,10 @@ fn draw(f: &mut ratatui::Frame, form: &Form, path: &Path) {
     f.render_widget(Paragraph::new(lines).alignment(Alignment::Left).wrap(Wrap { trim: false }), inner);
 
     // cursor in the focused field
-    if form.pending.is_none() {
+    if form.pending.is_none() && form.use_key {
         let fi = &form.fields[form.focus];
         let before: String = fi.text().chars().take(fi.cursor()).collect();
-        let before_w = if form.focus == 2 { before.chars().count() } else { before.width() };
+        let before_w = if form.focus == 1 { before.chars().count() } else { before.width() };
         f.set_cursor_position(Position { x: inner.x + (LABEL_W + before_w) as u16, y: inner.y + 3 + form.focus as u16 });
     }
 }
@@ -393,25 +393,24 @@ mod tests {
 
     #[test]
     fn browser_login_is_the_default() {
-        let mut form = Form::default();
-        form.fields[0].set("Jane Doe");
+        let form = Form::default();
+        // nothing to fill in: who you are comes from the login
         assert!(form.complete());
         let s = screen(&form);
-        assert!(s.contains("Jane Doe") && s.contains("in the browser") && s.contains("log in"));
-        assert!(!s.contains("API secret"));
-        assert!(cfg_from(&form).oauth);
+        assert!(s.contains("in the browser") && s.contains("log in"));
+        assert!(!s.contains("API secret") && !s.contains("Your name"));
+        let cfg = cfg_from(&form);
+        assert!(cfg.oauth && cfg.user.is_empty());
     }
 
     #[test]
     fn key_mode_masks_secret() {
         let mut form = Form { use_key: true, ..Default::default() };
-        form.fields[0].set("Jane Doe");
-        form.fields[2].set("topsecret");
+        form.fields[1].set("topsecret");
         form.focus = 1;
-        assert_eq!(form.next_empty(), 1);
+        assert_eq!(form.next_empty(), 0);
         assert!(!form.complete());
         let s = screen(&form);
-        assert!(s.contains("Jane Doe"));
         assert!(s.contains("•••••••••"));
         assert!(!s.contains("topsecret"));
         assert!(s.contains(DEFAULT_URL));

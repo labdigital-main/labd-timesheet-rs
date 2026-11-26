@@ -230,18 +230,6 @@ impl JiraClient {
     }
 }
 
-/// Body of a JSON-RPC response, sent as plain JSON or as server-sent events.
-fn rpc_body(text: &str) -> Result<Value> {
-    if let Ok(v) = serde_json::from_str(text) {
-        return Ok(v);
-    }
-    let data: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).collect();
-    data.iter()
-        .rev()
-        .find_map(|d| serde_json::from_str::<Value>(d).ok().filter(|v| v.get("result").is_some() || v.get("error").is_some()))
-        .ok_or_else(|| anyhow!("unexpected answer from the Atlassian MCP server"))
-}
-
 /// First string `summary` field in `v` (`fields.summary` of an issue).
 fn find_summary(v: &Value) -> Option<&str> {
     match v {
@@ -257,7 +245,7 @@ fn find_summary(v: &Value) -> Option<&str> {
 }
 
 fn parse_mcp_title(text: &str) -> Result<Option<String>> {
-    let v = rpc_body(text)?;
+    let v = crate::mcp::rpc_body(text)?;
     if let Some(e) = v.get("error") {
         bail!("Atlassian MCP error: {}", e["message"].as_str().unwrap_or("unknown"));
     }

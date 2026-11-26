@@ -24,7 +24,7 @@ pub struct Loaded {
 /// the Simplicate connection. Doesn't log in yet.
 pub fn load(demo: bool, dry_run: bool) -> Result<Loaded> {
     if demo {
-        let cfg = Config { user: "Demo User".into(), ..Default::default() };
+        let cfg = Config::default();
         return Ok(Loaded { cfg, conn: Conn::Demo(FakeBackend::demo()), cache: Cache::load(None), demo, dry_run });
     }
     let mut cfg = Config::load()?;

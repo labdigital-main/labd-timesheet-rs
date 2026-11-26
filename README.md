@@ -21,21 +21,43 @@ A fast terminal UI for logging hours in Simplicate. It is a Rust/ratatui rewrite
 
 ## Install
 
-Download the archive for your platform from this repository's GitHub Releases page, unpack it and put
-`timesheet` on your `PATH`:
+Download from this repository's GitHub Releases page.
+
+### macOS
+
+Download `Timesheet-X.Y.Z.pkg` and double-click it. The installer puts **Timesheet** in
+Applications and the `timesheet` command in `/usr/local/bin`, for the terminal UI. One package works
+on Apple silicon and Intel Macs, macOS 10.13 and newer.
+
+The installer isn't signed by Apple yet, so the first time macOS says it can't check it:
+
+1. Click **Done** (not "Move to Trash").
+2. Open **System Settings → Privacy & Security**, scroll down to the message about
+   `Timesheet-X.Y.Z.pkg`, and click **Open Anyway**.
+3. Confirm, and the installer starts. Updates install the same way.
+
+To uninstall, delete Timesheet from Applications and run `sudo rm /usr/local/bin/timesheet`.
+
+### Linux
+
+Download the archive for your machine, unpack it, and put `timesheet` on your `PATH` (for example
+`~/.local/bin`):
 
 | platform                         | archive                                  |
 |----------------------------------|------------------------------------------|
 | Ubuntu 20.04+ / Linux, x86_64    | `timesheet-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
 | Ubuntu 20.04+ / Linux, arm64     | `timesheet-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS 11+, Apple silicon         | `timesheet-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
-| macOS 10.13+, Intel              | `timesheet-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
+
+Then run `timesheet --install-desktop` once to add Timesheet, with its icon, to your desktop's
+application menu.
 
 The Linux binaries link only glibc's core libraries (built against glibc 2.31) and need nothing
-else installed. One binary runs on Ubuntu 20.04 and newer. They include the window
-(the default), which loads X11 or Wayland and the graphics drivers when it opens, so the same
-binary runs the terminal UI on servers without a desktop. The macOS binaries only link system libraries. On macOS, if Gatekeeper blocks the
-unsigned binary, run `xattr -d com.apple.quarantine timesheet` once.
+else installed: one binary runs on Ubuntu 20.04 and newer. The window loads X11 or Wayland and the
+graphics drivers when it opens, so the same binary runs the terminal UI on servers without a
+desktop.
+
+The plain macOS binaries are also on the release page (`timesheet-vX.Y.Z-*-apple-darwin.tar.gz`),
+for use without the installer.
 
 Or build it yourself:
 
@@ -48,6 +70,7 @@ Or build it yourself:
     timesheet --dry-run    # real data, but nothing is posted, deleted or saved (also --dry, -n)
     timesheet --demo       # fake data, no network, no config needed
     timesheet --ls [TAG]   # show what TAG resolves to (or all open projects)
+    timesheet --whoami     # which Simplicate employee your login belongs to
     timesheet --jira-login # log in to Jira in the browser (prints the link)
     timesheet --outlook-login  # log in to Outlook in the browser (prints the link)
 
@@ -125,8 +148,8 @@ calendar, and the week panel are in both.
 - **Light and dark:** the window follows the system setting. `TIMESHEET_THEME=light` or `dark`
   overrides it.
 - **Keyboard:** everything works from the keyboard. Tab and Shift+Tab move between controls, and
-  the terminal UI's shortcuts work with ⌘ on macOS and Ctrl elsewhere (⌘P/Ctrl+P planned, ⌘O/Ctrl+O
-  calendar, ⌘T/Ctrl+T today, Page Up/Down for days, F1 help, F2 week panel).
+  the terminal UI's shortcuts work with Cmd on macOS and Ctrl elsewhere (Cmd+P/Ctrl+P planned,
+  Cmd+O/Ctrl+O calendar, Cmd+T/Ctrl+T today, Page Up/Down for days, F1 help, F2 week panel).
 - **Screen readers:** every control has a text label for VoiceOver (macOS) and Orca (Linux).
   Status is given in words (`under by 8:30`, `Error: …`), never by colour alone. Tests check that
   each control has an accessible name.
@@ -235,15 +258,21 @@ tool, you can't log on future dates or on dates more than 60 days back.
 
 ## Config (`~/.timesheet`)
 
-On the first run, without a config file, a setup screen asks for your name and lets you log in with
-your Simplicate account in the browser. Ctrl+K switches to an API key and secret instead. It checks
-your name against Simplicate and writes the file (mode 600) with
+On the first run, without a config file, a setup screen lets you log in with your Simplicate
+account in the browser, or use an API key and secret instead (Ctrl+K in the terminal). It checks the
+login with Simplicate and writes the file (mode 600) with
 `url=https://labdigital.simplicate.nl/api/v2` and empty `project_aliases` and `project_numbers` sections.
 An existing `[simplicate.tickets]` section (from the python tool) is still read.
 
+**Who you are comes from Simplicate.** Timesheet doesn't need your name. It asks Simplicate's MCP
+server which employee is behind the login, and shows the name Simplicate has.
+
+- **API key:** needs "MCP usage" enabled in Simplicate (Settings → API keys) for this to work.
+- **Older configs:** a `user=` line is no longer needed. It's only used when the API key can't
+  identify you, and the python tool still needs it.
+
 ```ini
 [simplicate]
-user=<Full Name as defined in Simplicate>
 url=https://labdigital.simplicate.nl/api/v2
 auth=oauth
 # or, instead of auth=oauth:

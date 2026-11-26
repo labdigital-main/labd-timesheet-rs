@@ -3,7 +3,7 @@
 //!
 //! Accessibility: every control is a real widget with a text label (exposed to
 //! VoiceOver / Orca through AccessKit), everything works from the keyboard (Tab
-//! moves focus, the terminal UI's shortcuts work with ⌘ on macOS and Ctrl
+//! moves focus, the terminal UI's shortcuts work with Cmd on macOS and Ctrl
 //! elsewhere), nothing is told by colour alone, and the window follows the
 //! system's light or dark mode.
 
@@ -23,7 +23,8 @@ pub fn run(demo: bool, dry_run: bool) -> Result<()> {
             .with_title("Timesheet")
             .with_app_id("timesheet")
             .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_min_inner_size([760.0, 520.0])
+            .with_icon(std::sync::Arc::new(icon())),
         ..Default::default()
     };
     eframe::run_native(
@@ -40,6 +41,13 @@ pub fn run(demo: bool, dry_run: bool) -> Result<()> {
         }),
     )
     .map_err(|e| anyhow!("cannot open the window: {e}"))
+}
+
+/// The app icon (also used for the Linux menu entry).
+pub const ICON_PNG: &[u8] = include_bytes!("../packaging/icon-256.png");
+
+fn icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default()
 }
 
 /// Light, dark, or (default) the system's choice; `TIMESHEET_THEME=light|dark` overrides it.
@@ -137,7 +145,6 @@ struct Shell {
 #[derive(Default)]
 struct SetupView {
     form: crate::setup::Form,
-    name: String,
     key: String,
     secret: String,
 }
@@ -196,7 +203,7 @@ impl eframe::App for Shell {
             && let Stage::Checking(mut v, _) = std::mem::replace(&mut self.stage, Stage::Failed(String::new()))
         {
             self.stage = match result.and_then(|name| {
-                crate::setup::save(&v.form, &crate::config::config_path(), Some(&name)).map_err(|e| format!("cannot write ~/.timesheet: {e:#}"))
+                crate::setup::save(&v.form, &crate::config::config_path()).map(|_| name).map_err(|e| format!("cannot write ~/.timesheet: {e:#}"))
             }) {
                 Ok(_) => self.connect(),
                 Err(e) => {
@@ -344,7 +351,7 @@ fn login_link(ui: &mut egui::Ui, url: &str) {
 fn setup_view(ui: &mut egui::Ui, v: &mut SetupView) -> Option<Next> {
     ui.heading("Welcome to Timesheet");
     ui.add_space(6.0);
-    ui.label("Timesheet logs your hours in Simplicate. Tell it who you are; it saves this in ~/.timesheet.");
+    ui.label("Timesheet logs your hours in Simplicate. Connect it to your Simplicate account; who you are comes from there. The settings are saved in ~/.timesheet.");
     ui.add_space(12.0);
     if let Some(p) = &v.form.pending {
         ui.strong("Log in to Simplicate in your browser");
@@ -357,14 +364,11 @@ fn setup_view(ui: &mut egui::Ui, v: &mut SetupView) -> Option<Next> {
         }
         return None;
     }
-    let label = ui.label("Your full name, exactly as in Simplicate");
-    ui.add(egui::TextEdit::singleline(&mut v.name).desired_width(f32::INFINITY)).labelled_by(label.id);
-    ui.add_space(10.0);
     ui.label("How to connect");
     ui.radio_value(&mut v.form.use_key, false, "Log in with my Simplicate account in the browser (recommended)");
     ui.radio_value(&mut v.form.use_key, true, "Use an API key and secret");
     if v.form.use_key {
-        let l = ui.label("API key");
+        let l = ui.label("API key (with \"MCP usage\" enabled in Simplicate)");
         ui.add(egui::TextEdit::singleline(&mut v.key).desired_width(f32::INFINITY)).labelled_by(l.id);
         let l = ui.label("API secret");
         ui.add(egui::TextEdit::singleline(&mut v.secret).password(true).desired_width(f32::INFINITY)).labelled_by(l.id);
@@ -374,14 +378,13 @@ fn setup_view(ui: &mut egui::Ui, v: &mut SetupView) -> Option<Next> {
         ui.colored_label(tone(ui, Tone::Err), format!("Error: {e}"));
     }
     ui.add_space(12.0);
-    let ready = !v.name.trim().is_empty() && (!v.form.use_key || (!v.key.trim().is_empty() && !v.secret.trim().is_empty()));
+    let ready = !v.form.use_key || (!v.key.trim().is_empty() && !v.secret.trim().is_empty());
     let go = ui.add_enabled(ready, egui::Button::new("Continue")).clicked();
     if !go {
         return None;
     }
-    v.form.fields[0].set(v.name.trim());
-    v.form.fields[1].set(v.key.trim());
-    v.form.fields[2].set(v.secret.trim());
+    v.form.fields[0].set(v.key.trim());
+    v.form.fields[1].set(v.secret.trim());
     v.form.error = None;
     if v.form.use_key {
         return Some(Next::Save);
@@ -518,7 +521,7 @@ impl eframe::App for Gui {
 impl Gui {
     // ------------------------------------------------------------ keyboard
 
-    /// The terminal UI's shortcuts, with ⌘ on macOS (Ctrl elsewhere).
+    /// The terminal UI's shortcuts, with Cmd on macOS (Ctrl elsewhere).
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
         let typing = ctx.memory(|m| m.focused()).is_some_and(|id| id == egui::Id::unique("entry_line") || id == egui::Id::unique("picker_filter"));
@@ -1131,9 +1134,14 @@ fn plain(text: &str) -> String {
         .replace("⏎", "Enter")
 }
 
-/// `⌘X` on macOS, `Ctrl+X` elsewhere.
+/// `Cmd+X` on macOS, `Ctrl+X` elsewhere: in words, as egui's font has no `⌘`
+/// (and screen readers say it better).
 fn shortcut(k: &str) -> String {
-    if cfg!(target_os = "macos") { format!("⌘{k}") } else { format!("Ctrl+{k}") }
+    shortcut_on(cfg!(target_os = "macos"), k)
+}
+
+fn shortcut_on(mac: bool, k: &str) -> String {
+    if mac { format!("Cmd+{k}") } else { format!("Ctrl+{k}") }
 }
 
 #[cfg(test)]
@@ -1264,6 +1272,15 @@ mod tests {
         };
         let (x, y) = (lum(a), lum(b));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn shortcut_hints_are_plain_text_on_every_platform() {
+        // the Mac variant isn't drawn by the tests on Linux: check it here
+        for mac in [false, true] {
+            let hint = shortcut_on(mac, "P");
+            assert!(hint.is_ascii(), "{hint}");
+        }
     }
 
     #[test]

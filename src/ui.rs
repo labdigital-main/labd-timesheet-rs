@@ -860,7 +860,7 @@ mod tests {
         let (mut app, _) = app();
         app.input.set("rensa 1.30");
         let small = dump(&app, 80, 24);
-        assert!(small.contains("Jane Doe"));
+        assert!(small.contains("Demo User"), "the name comes from Simplicate");
         assert!(small.contains("RENSA"));
         assert!(small.contains("1:30"));
         let wide = dump(&app, 140, 30);
