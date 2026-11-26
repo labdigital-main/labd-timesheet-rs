@@ -74,6 +74,10 @@ struct Gui {
     styled: bool,
     /// text typed while an entry is being logged, handed to the app afterwards
     held: bool,
+    /// the hours dialog's field
+    hours_text: String,
+    /// where the input field is (the suggestions open above it)
+    field_rect: Option<egui::Rect>,
 }
 
 /// Linux: follow the desktop's light/dark setting (the XDG desktop portal's
@@ -349,11 +353,16 @@ impl Shell {
 fn language_menu(ui: &mut egui::Ui, choice: &mut crate::i18n::Choice) -> bool {
     let before = *choice;
     let label = ui.label(t!("lang.title"));
+    choice_flag(ui, *choice);
     egui::ComboBox::from_id_salt("language")
         .selected_text(crate::app::language_label(*choice))
+        .width(190.0)
         .show_ui(ui, |ui| {
             for c in crate::app::language_options() {
-                ui.selectable_value(choice, c, crate::app::language_label(c));
+                ui.horizontal(|ui| {
+                    choice_flag(ui, c);
+                    ui.selectable_value(choice, c, crate::app::language_label(c));
+                });
             }
         })
         .response
@@ -438,46 +447,182 @@ impl Gui {
     fn new(app: App, rt: Runtime) -> Gui {
         let mut app = app;
         app.in_window = true;
-        Gui { app, rt, line: String::new(), synced: String::new(), filter: String::new(), focus_input: true, styled: false, held: false }
+        Gui { app, rt, line: String::new(), synced: String::new(), filter: String::new(), focus_input: true, styled: false, held: false, hours_text: String::new(), field_rect: None }
     }
 
     /// Text a little larger than egui's default, for legibility.
     fn style(ctx: &egui::Context) {
+        brand_fonts(ctx);
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
             ctx.style_mut_of(theme, |s| {
-                // a little larger than egui's default, for legibility
+                // a little larger than egui's default, for legibility; headings in Archivo SemiBold
                 for (style, font) in s.text_styles.iter_mut() {
                     font.size = match style {
                         egui::TextStyle::Heading => 20.0,
                         egui::TextStyle::Small => 12.0,
                         _ => 15.0,
                     };
+                    if *style == egui::TextStyle::Heading {
+                        font.family = egui::FontFamily::Name("heading".into());
+                    }
                 }
-                // outline controls at rest, so empty text fields stand out from the background
-                let edge = if theme == egui::Theme::Light { Color32::from_gray(140) } else { Color32::from_gray(110) };
-                s.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, edge);
-                // body text at 7:1 or more
-                s.visuals.widgets.noninteractive.fg_stroke.color =
-                    if theme == egui::Theme::Light { Color32::from_gray(30) } else { Color32::from_gray(220) };
-                // dimmed text (hints, "not planned", the preview) still readable: at least 4.5:1
-                s.visuals.weak_text_color = Some(if theme == egui::Theme::Light { Color32::from_gray(95) } else { Color32::from_gray(160) });
+                brand_visuals(&mut s.visuals, theme == egui::Theme::Dark);
             });
         }
     }
 }
 
-/// Colours that keep enough contrast in both themes.
+// ---------------------------------------------------------------- Lab Digital style
+
+/// Lab Digital's colours (labdigital.nl).
+mod brand {
+    use eframe::egui::Color32;
+    /// the signature green
+    pub const GREEN: Color32 = Color32::from_rgb(0x02, 0xff, 0x5d);
+    /// deep purple: dark backgrounds, text on light ones
+    pub const PURPLE: Color32 = Color32::from_rgb(0x21, 0x02, 0x44);
+    pub const LILAC: Color32 = Color32::from_rgb(0xbb, 0x9d, 0xfc);
+    pub const YELLOW: Color32 = Color32::from_rgb(0xff, 0xd5, 0x00);
+    /// muted purple used for secondary text on the site
+    pub const MUTED: Color32 = Color32::from_rgb(0x4b, 0x40, 0x66);
+}
+
+/// Archivo (Lab Digital's body font; SIL Open Font License, see
+/// packaging/fonts/Archivo-OFL.txt), egui's fonts behind it for other symbols.
+fn brand_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "archivo".into(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../packaging/fonts/Archivo-Regular.ttf"))),
+    );
+    fonts.font_data.insert(
+        "archivo-semibold".into(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../packaging/fonts/Archivo-SemiBold.ttf"))),
+    );
+    let fallback = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    fonts.families.insert(egui::FontFamily::Proportional, [vec!["archivo".to_string()], fallback.clone()].concat());
+    fonts.families.insert(egui::FontFamily::Name("heading".into()), [vec!["archivo-semibold".to_string()], fallback].concat());
+    ctx.set_fonts(fonts);
+}
+
+/// Lab Digital's colours, with enough contrast (tested): dark is deep purple with
+/// the green as accent; light is white with deep-purple text and green selections.
+fn brand_visuals(v: &mut egui::Visuals, dark: bool) {
+    use brand::{GREEN, MUTED, PURPLE};
+    let (bg, surface, field, stripe, text, weak, edge, button, hover, press) = if dark {
+        (
+            PURPLE,
+            Color32::from_rgb(0x2b, 0x0b, 0x52),
+            Color32::from_rgb(0x16, 0x01, 0x2e),
+            Color32::from_rgb(0x2b, 0x0b, 0x52),
+            Color32::from_rgb(0xf6, 0xf3, 0xff),
+            Color32::from_rgb(0xc9, 0xbd, 0xe6),
+            Color32::from_rgb(0x8a, 0x78, 0xb8),
+            Color32::from_rgb(0x3a, 0x1a, 0x66),
+            Color32::from_rgb(0x4b, 0x2a, 0x80),
+            Color32::from_rgb(0x5c, 0x3a, 0x99),
+        )
+    } else {
+        (
+            Color32::WHITE,
+            Color32::from_rgb(0xfa, 0xfa, 0xfa),
+            Color32::WHITE,
+            Color32::from_rgb(0xf3, 0xf0, 0xfa),
+            PURPLE,
+            MUTED,
+            Color32::from_rgb(0x8c, 0x80, 0xa8),
+            Color32::from_rgb(0xf0, 0xeb, 0xfa),
+            Color32::from_rgb(0xe2, 0xd8, 0xfa),
+            Color32::from_rgb(0xd2, 0xc4, 0xf7),
+        )
+    };
+    v.panel_fill = bg;
+    v.window_fill = surface;
+    v.extreme_bg_color = field;
+    v.faint_bg_color = stripe;
+    v.window_stroke = egui::Stroke::new(1.0, edge);
+    v.weak_text_color = Some(weak);
+    v.hyperlink_color = if dark { GREEN } else { PURPLE };
+    // selections, progress, focus: the green, with deep purple on it
+    v.selection.bg_fill = GREEN;
+    v.selection.stroke = egui::Stroke::new(1.0, PURPLE);
+    let w = &mut v.widgets;
+    w.noninteractive.fg_stroke.color = text;
+    w.noninteractive.bg_stroke.color = edge;
+    w.noninteractive.bg_fill = bg;
+    for (state, fill) in [(&mut w.inactive, button), (&mut w.hovered, hover), (&mut w.active, press), (&mut w.open, hover)] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.fg_stroke.color = text;
+        // outlined at rest too, so empty fields stand out from the background
+        state.bg_stroke = egui::Stroke::new(1.0, edge);
+    }
+    w.hovered.bg_stroke = egui::Stroke::new(1.0, if dark { GREEN } else { PURPLE });
+    w.active.bg_stroke = egui::Stroke::new(1.5, if dark { GREEN } else { PURPLE });
+}
+
+/// A small flag for a language (drawn: egui's fonts have no flag emoji). Decorative:
+/// the language's name next to it is what screen readers read.
+fn flag(ui: &mut egui::Ui, lang: crate::i18n::Lang) {
+    use crate::i18n::Lang;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(21.0, 14.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let rgb = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+    let bands = |colors: &[(u32, f32)], vertical: bool| {
+        let total: f32 = colors.iter().map(|c| c.1).sum();
+        let mut at = 0.0;
+        for &(c, part) in colors {
+            let (a, b) = (at / total, (at + part) / total);
+            let r = if vertical {
+                egui::Rect::from_x_y_ranges(rect.left() + a * rect.width()..=rect.left() + b * rect.width(), rect.y_range())
+            } else {
+                egui::Rect::from_x_y_ranges(rect.x_range(), rect.top() + a * rect.height()..=rect.top() + b * rect.height())
+            };
+            p.rect_filled(r, 0.0, rgb(c));
+            at += part;
+        }
+    };
+    match lang {
+        Lang::Nl => bands(&[(0xae1c28, 1.0), (0xffffff, 1.0), (0x21468b, 1.0)], false),
+        Lang::De => bands(&[(0x000000, 1.0), (0xdd0000, 1.0), (0xffce00, 1.0)], false),
+        Lang::Fr => bands(&[(0x0055a4, 1.0), (0xffffff, 1.0), (0xef4135, 1.0)], true),
+        Lang::Es => bands(&[(0xaa151b, 1.0), (0xf1bf00, 2.0), (0xaa151b, 1.0)], false),
+        Lang::En => {
+            // the Union Jack, simplified
+            p.rect_filled(rect, 0.0, rgb(0x012169));
+            let (lt, rb, rt, lb) = (rect.left_top(), rect.right_bottom(), rect.right_top(), rect.left_bottom());
+            for (a, b) in [(lt, rb), (rt, lb)] {
+                p.line_segment([a, b], egui::Stroke::new(3.0, Color32::WHITE));
+                p.line_segment([a, b], egui::Stroke::new(1.2, rgb(0xc8102e)));
+            }
+            let c = rect.center();
+            p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(rect.width(), 4.6)), 0.0, Color32::WHITE);
+            p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(4.6, rect.height())), 0.0, Color32::WHITE);
+            p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(rect.width(), 2.6)), 0.0, rgb(0xc8102e));
+            p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(2.6, rect.height())), 0.0, rgb(0xc8102e));
+        }
+    }
+    // a hairline, so white parts stand out on a light background
+    p.rect_stroke(rect, 1.0, egui::Stroke::new(1.0, Color32::from_black_alpha(60)), egui::StrokeKind::Inside);
+}
+
+/// The flag for a language choice (the system's: its language's flag).
+fn choice_flag(ui: &mut egui::Ui, c: crate::i18n::Choice) {
+    flag(ui, c.lang());
+}
+
+/// Status colours that keep enough contrast in both themes (Lab Digital's where they do).
 fn tone(ui: &egui::Ui, kind: Tone) -> Color32 {
     let dark = ui.visuals().dark_mode;
     match (kind, dark) {
-        (Tone::Ok, true) => Color32::from_rgb(110, 210, 120),
-        (Tone::Ok, false) => Color32::from_rgb(20, 120, 40),
-        (Tone::Warn, true) => Color32::from_rgb(240, 200, 90),
-        (Tone::Warn, false) => Color32::from_rgb(150, 95, 0),
-        (Tone::Err, true) => Color32::from_rgb(255, 120, 110),
-        (Tone::Err, false) => Color32::from_rgb(180, 30, 30),
-        (Tone::Leave, true) => Color32::from_rgb(220, 140, 230),
-        (Tone::Leave, false) => Color32::from_rgb(130, 40, 140),
+        (Tone::Ok, true) => brand::GREEN,
+        (Tone::Ok, false) => Color32::from_rgb(0x0b, 0x7a, 0x3b),
+        (Tone::Warn, true) => brand::YELLOW,
+        (Tone::Warn, false) => Color32::from_rgb(0x8a, 0x5a, 0x00),
+        (Tone::Err, true) => Color32::from_rgb(0xff, 0x8a, 0x80),
+        (Tone::Err, false) => Color32::from_rgb(0xb4, 0x23, 0x18),
+        (Tone::Leave, true) => brand::LILAC,
+        (Tone::Leave, false) => Color32::from_rgb(0x6b, 0x2f, 0xb3),
     }
 }
 
@@ -559,7 +704,9 @@ impl Gui {
     /// The terminal UI's shortcuts, with Cmd on macOS (Ctrl elsewhere).
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
-        let typing = ctx.memory(|m| m.focused()).is_some_and(|id| id == egui::Id::unique("entry_line") || id == egui::Id::unique("picker_filter"));
+        let typing = ctx.memory(|m| m.focused()).is_some_and(|id| {
+            id == egui::Id::unique("entry_line") || id == egui::Id::unique("picker_filter") || id == egui::Id::unique("hours_field")
+        });
         let modal = !matches!(self.app.mode, Mode::Normal);
         for ev in events {
             let egui::Event::Key { key: k, pressed: true, modifiers, .. } = ev else { continue };
@@ -583,10 +730,11 @@ impl Gui {
                 // Enter in a dialog: unless a button has focus (it handles Enter itself)
                 Key::Enter if modal && (typing || ctx.memory(|m| m.focused()).is_none()) => Some(key(KeyCode::Enter)),
                 // single-key answers in the review and questions
-                Key::Y | Key::N | Key::E if !cmd && matches!(self.app.mode, Mode::Review | Mode::Ask(_) | Mode::ConfirmDelete(_)) => {
+                Key::Y | Key::N | Key::E | Key::U if !cmd && matches!(self.app.mode, Mode::Review | Mode::Ask(_) | Mode::ConfirmDelete(_)) => {
                     let c = match k {
                         Key::Y => 'y',
                         Key::N => 'n',
+                        Key::U => 'u',
                         _ => 'e',
                     };
                     Some(key(KeyCode::Char(c)))
@@ -774,12 +922,31 @@ impl Gui {
         let label = ui.label(RichText::new(t!("gui.input_label")).strong());
         let mut submit = false;
         let mut alt = false;
+        let suggesting = !self.app.dropdown().is_empty();
         ui.horizontal(|ui| {
             let edit = egui::TextEdit::singleline(&mut self.line)
                 .id(egui::Id::unique("entry_line"))
                 .hint_text(t!("gui.input_hint"))
+                // while suggestions show, Tab completes (and stays here); otherwise it moves focus
+                .lock_focus(suggesting)
                 .desired_width(ui.available_width() - 90.0);
             let resp = ui.add(edit).labelled_by(label.id);
+            self.field_rect = Some(resp.rect);
+            // Tab (the field keeps the focus while suggesting): take the (first) suggestion
+            if suggesting && resp.has_focus() && ui.input(|i| i.key_pressed(Key::Tab) && !i.modifiers.shift) {
+                self.app.on_key(key(KeyCode::Tab));
+                self.focus_input = true;
+            }
+            // Esc: close the suggestions, else clear the field (and stop editing an entry)
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                if suggesting {
+                    self.app.on_key(key(KeyCode::Esc));
+                } else {
+                    self.app.input.clear();
+                    self.app.editing = None;
+                }
+                self.focus_input = true;
+            }
             if self.focus_input && matches!(self.app.mode, Mode::Normal) {
                 resp.request_focus();
                 self.focus_input = false;
@@ -796,14 +963,9 @@ impl Gui {
                 }
             }
             if resp.has_focus() {
-                let (up, down, tab) = ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Tab)));
+                let (up, down) = ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
                 if up || down {
                     self.app.on_key(key(if up { KeyCode::Up } else { KeyCode::Down }));
-                }
-                // Tab completes while suggestions are shown; otherwise it moves focus as usual
-                if tab && !self.app.dropdown().is_empty() {
-                    self.app.on_key(key(KeyCode::Tab));
-                    self.focus_input = true;
                 }
             }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -821,19 +983,29 @@ impl Gui {
             self.app.on_key(KeyEvent::new(KeyCode::Enter, mods));
         }
 
-        // suggestions while typing the tag
+        // suggestions while typing the tag: a dropdown just above the field
         let dd = self.app.dropdown();
-        if !dd.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(t!("gui.suggestions")).weak());
-                for (i, c) in dd.iter().enumerate() {
-                    let text = plain(&if c.detail.is_empty() { c.label.clone() } else { format!("{} — {}", c.label, c.detail) });
-                    if ui.add(egui::Button::selectable(self.app.dd_sel == Some(i), text)).clicked() {
-                        self.app.accept(c.clone());
-                        self.focus_input = true;
-                    }
-                }
-            });
+        if let Some(field) = self.field_rect.filter(|_| !dd.is_empty() && matches!(self.app.mode, Mode::Normal)) {
+            egui::Area::new(egui::Id::unique("suggestions"))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(field.left_top() - egui::vec2(0.0, 4.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width(field.width().min(720.0));
+                        ui.label(RichText::new(t!("gui.suggestions")).weak());
+                        for (i, c) in dd.iter().enumerate() {
+                            let text = plain(&if c.detail.is_empty() { c.label.clone() } else { format!("{} — {}", c.label, c.detail) });
+                            // the first one is what Tab takes, until one is chosen with the arrows
+                            let on = self.app.dd_sel == Some(i) || (self.app.dd_sel.is_none() && i == 0);
+                            let resp = ui.add(egui::Button::selectable(on, text).min_size(egui::vec2(ui.available_width(), 0.0)));
+                            if resp.clicked() {
+                                self.app.accept(c.clone());
+                                self.focus_input = true;
+                            }
+                        }
+                    });
+                });
         }
 
         // what the entry will be logged as (same words as the terminal UI)
@@ -1018,16 +1190,56 @@ impl Gui {
                 }
             }
             Mode::Review => self.review_dialog(ctx),
+            Mode::Hours { tag, error, .. } => {
+                let mut go = false;
+                let mut cancel = false;
+                let r = egui::Modal::new(egui::Id::unique("hours")).show(ctx, |ui| {
+                    let label = ui.heading(t!("hours.title", tag = tag));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.hours_text).id(egui::Id::unique("hours_field")).hint_text(t!("hours.hint")),
+                    );
+                    let resp = resp.labelled_by(label.id);
+                    if !resp.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                        resp.request_focus();
+                    }
+                    if let Some(e) = &error {
+                        ui.colored_label(tone(ui, Tone::Err), t!("gui.error", message = e));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        go = ui.button(t!("gui.log")).clicked();
+                        cancel = ui.button(t!("gui.cancel")).clicked();
+                    });
+                });
+                // the field -> the app (Enter in it reaches the app as a key)
+                if let Mode::Hours { input, .. } = &mut self.app.mode
+                    && input.text() != self.hours_text
+                {
+                    input.set(&self.hours_text);
+                }
+                if go {
+                    let text = self.hours_text.clone();
+                    self.app.confirm_hours(&text);
+                } else if cancel || r.should_close() {
+                    self.app.mode = Mode::Normal;
+                }
+                if !matches!(self.app.mode, Mode::Hours { .. }) {
+                    self.hours_text.clear();
+                }
+            }
             Mode::Language(sel) => {
                 let mut chosen = None;
                 let r = egui::Modal::new(egui::Id::unique("language")).show(ctx, |ui| {
                     ui.heading(t!("lang.title"));
                     for (i, c) in crate::app::language_options().into_iter().enumerate() {
                         let on = c == self.app.language;
-                        let resp = ui.add(egui::Button::selectable(on || i == sel, crate::app::language_label(c)).min_size(egui::vec2(260.0, 0.0)));
-                        if resp.clicked() {
-                            chosen = Some(c);
-                        }
+                        ui.horizontal(|ui| {
+                            choice_flag(ui, c);
+                            let resp = ui.add(egui::Button::selectable(on || i == sel, crate::app::language_label(c)).min_size(egui::vec2(260.0, 0.0)));
+                            if resp.clicked() {
+                                chosen = Some(c);
+                            }
+                        });
                     }
                     ui.add_space(6.0);
                     ui.button(t!("gui.close")).clicked()
@@ -1049,6 +1261,7 @@ impl Gui {
             Select(usize),
             Book,
             Skip,
+            Unskip,
             Edit,
             Close,
         }
@@ -1066,6 +1279,8 @@ impl Gui {
                         Status::Skipped => format!("{} ", t!("gui.status_skipped")),
                     };
                     let text = plain(&format!("{state}{}  {}\n{}", fmt_hm(it.hours), it.label, it.detail));
+                    // skipped: struck through (and said in words, for screen readers)
+                    let text = if it.status == Status::Skipped { RichText::new(text).strikethrough().weak() } else { RichText::new(text) };
                     let resp = ui.add(egui::Button::selectable(rv.selected == i, text).min_size(egui::vec2(ui.available_width(), 0.0)));
                     if resp.clicked() {
                         act = Some(Act::Select(i));
@@ -1077,11 +1292,16 @@ impl Gui {
             });
             ui.add_space(8.0);
             let open = rv.items.get(rv.selected).is_some_and(|i| i.status == Status::Open);
+            let skipped = rv.items.get(rv.selected).is_some_and(|i| i.status == Status::Skipped);
             ui.horizontal(|ui| {
                 if ui.add_enabled(open, egui::Button::new(t!("gui.book"))).on_hover_text(t!("gui.book_hint")).clicked() {
                     act = Some(Act::Book);
                 }
-                if ui.add_enabled(open, egui::Button::new(t!("gui.skip"))).on_hover_text("N").clicked() {
+                if skipped {
+                    if ui.button(t!("gui.unskip")).on_hover_text(t!("gui.unskip_hint")).clicked() {
+                        act = Some(Act::Unskip);
+                    }
+                } else if ui.add_enabled(open, egui::Button::new(t!("gui.skip"))).on_hover_text("N").clicked() {
                     act = Some(Act::Skip);
                 }
                 if ui.add_enabled(open, egui::Button::new(t!("gui.edit_first"))).on_hover_text(t!("gui.edit_first_hint")).clicked() {
@@ -1103,6 +1323,7 @@ impl Gui {
             }
             Some(Act::Book) => self.app.on_key(key(KeyCode::Enter)),
             Some(Act::Skip) => self.app.on_key(key(KeyCode::Char('n'))),
+            Some(Act::Unskip) => self.app.on_key(key(KeyCode::Char('u'))),
             Some(Act::Edit) => self.app.on_key(key(KeyCode::Char('e'))),
             Some(Act::Close) => self.app.on_key(key(KeyCode::Esc)),
             None => {}
@@ -1363,6 +1584,15 @@ mod tests {
                 }
                 let weak = contrast(ui.visuals().weak_text_color(), bg);
                 assert!(weak >= 4.5, "dimmed text too faint (dark={dark}): {weak:.2}");
+                // Lab Digital green selections with deep purple text on them
+                let sel = contrast(ui.visuals().selection.stroke.color, ui.visuals().selection.bg_fill);
+                assert!(sel >= 7.0, "selected text too faint (dark={dark}): {sel:.2}");
+                // button text on buttons, field text in fields
+                let w = &ui.visuals().widgets;
+                let button = contrast(w.inactive.fg_stroke.color, w.inactive.weak_bg_fill);
+                assert!(button >= 4.5, "button text too faint (dark={dark}): {button:.2}");
+                let field = contrast(ui.visuals().text_color(), ui.visuals().extreme_bg_color);
+                assert!(field >= 7.0, "field text too faint (dark={dark}): {field:.2}");
                 let text = contrast(ui.visuals().text_color(), bg);
                 assert!(text >= 7.0, "text too faint (dark={dark}): {text:.2}");
             });
@@ -1414,6 +1644,46 @@ mod tests {
         // the window is German now
         h.get_by_label(&t!("gui.today"));
         crate::i18n::set(crate::i18n::Lang::En);
+    }
+
+    #[test]
+    fn tab_completes_and_esc_clears_the_input() {
+        let mut h = harness();
+        let field = h.get_by_label("Log hours: tag hours [note]");
+        field.focus();
+        field.type_text("ren");
+        settle(&mut h);
+        assert!(!h.state().app.dropdown().is_empty(), "suggestions show");
+        h.check_accessibility();
+        // Tab takes the first suggestion and keeps the focus in the field
+        h.key_press(egui::Key::Tab);
+        settle(&mut h);
+        assert_eq!(h.state().app.input.text(), "rensa ");
+        assert!(h.state().line.starts_with("rensa"));
+        // Esc clears the field
+        h.key_press(egui::Key::Escape);
+        settle(&mut h);
+        assert_eq!(h.state().app.input.text(), "");
+        assert_eq!(h.state().line, "");
+    }
+
+    #[test]
+    fn missing_hours_are_asked_in_a_dialog() {
+        let mut h = harness();
+        let field = h.get_by_label("Log hours: tag hours [note]");
+        field.focus();
+        field.type_text("tech");
+        settle(&mut h);
+        h.get_by_label("Log").click();
+        settle(&mut h);
+        assert!(matches!(h.state().app.mode, Mode::Hours { .. }));
+        h.check_accessibility();
+        h.get_by_label("How many hours on TECH?").type_text("45m");
+        settle(&mut h);
+        // the dialog's Log (the other one belongs to the input line behind it)
+        h.get_all_by_label("Log").last().unwrap().click();
+        wait(&mut h, "logged", |g| toast(g).starts_with("logged"));
+        assert!(toast(h.state()).contains("0:45 on TECH"), "{}", toast(h.state()));
     }
 
     #[test]

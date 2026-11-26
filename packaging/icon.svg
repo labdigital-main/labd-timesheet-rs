@@ -1,28 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1fb5c7"/>
-      <stop offset="1" stop-color="#0b6f8f"/>
+      <stop offset="0" stop-color="#3a0d73"/>
+      <stop offset="1" stop-color="#210244"/>
     </linearGradient>
   </defs>
-  <!-- macOS icon grid: 824x824 body with a 100px margin -->
+  <!-- Lab Digital colours; macOS icon grid: 824x824 body with a 100px margin -->
   <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="url(#bg)"/>
   <circle cx="512" cy="512" r="300" fill="#ffffff"/>
-  <circle cx="512" cy="512" r="300" fill="none" stroke="#0b6f8f" stroke-opacity="0.15" stroke-width="12"/>
-  <!-- hour marks -->
-  <g stroke="#0b5b75" stroke-width="22" stroke-linecap="round">
+  <g stroke="#210244" stroke-width="22" stroke-linecap="round">
     <line x1="512" y1="248" x2="512" y2="292"/>
     <line x1="776" y1="512" x2="732" y2="512"/>
     <line x1="512" y1="776" x2="512" y2="732"/>
     <line x1="248" y1="512" x2="292" y2="512"/>
   </g>
-  <!-- hands -->
-  <g stroke="#0b3f52" stroke-linecap="round">
+  <g stroke="#210244" stroke-linecap="round">
     <line x1="512" y1="512" x2="512" y2="340" stroke-width="34"/>
     <line x1="512" y1="512" x2="640" y2="584" stroke-width="34"/>
   </g>
-  <circle cx="512" cy="512" r="30" fill="#0b3f52"/>
-  <!-- a tick: hours logged -->
-  <circle cx="752" cy="752" r="120" fill="#2fbf71" stroke="#ffffff" stroke-width="24"/>
-  <polyline points="696,754 738,796 810,712" fill="none" stroke="#ffffff" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="512" cy="512" r="30" fill="#210244"/>
+  <circle cx="752" cy="752" r="120" fill="#02ff5d" stroke="#210244" stroke-width="24"/>
+  <polyline points="696,754 738,796 810,712" fill="none" stroke="#210244" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

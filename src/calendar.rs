@@ -43,12 +43,16 @@ pub struct CalEvent {
     pub cancelled: bool,
     /// the user declined the invitation
     pub declined: bool,
+    /// shown as out of office (time off, not work)
+    pub out_of_office: bool,
+    /// marked private
+    pub private: bool,
 }
 
 impl CalEvent {
     /// Worth offering for booking at all.
     pub fn bookable(&self) -> bool {
-        !self.all_day && !self.cancelled && !self.declined && self.end > self.start
+        !self.all_day && !self.cancelled && !self.declined && !self.out_of_office && !self.private && self.end > self.start
     }
 
     /// Length in hours, within `day`, in whole minutes.
@@ -102,6 +106,8 @@ pub fn parse_events(v: &Value) -> Vec<CalEvent> {
                 all_day: e.get("isAllDay").and_then(Value::as_bool).unwrap_or(false),
                 cancelled: e.get("isCancelled").and_then(Value::as_bool).unwrap_or(false),
                 declined: e["responseStatus"]["response"].as_str() == Some("declined"),
+                out_of_office: e["showAs"].as_str() == Some("oof"),
+                private: matches!(e["sensitivity"].as_str(), Some("private" | "confidential")),
             })
         })
         .collect()
@@ -135,6 +141,8 @@ pub fn demo_events(day: NaiveDate) -> Vec<CalEvent> {
         all_day: false,
         cancelled: false,
         declined: false,
+        out_of_office: false,
+        private: false,
     };
     vec![
         ev("standup", "Acme standup", (9, 30), (9, 45), Some("standup")),
@@ -154,9 +162,12 @@ pub struct Memory {
     /// series never to offer again -> its subject (to recognise it when undoing)
     #[serde(default)]
     pub skip: BTreeMap<String, String>,
-    /// occurrences already booked or declined -> their day
+    /// occurrences already booked -> their day (before 1.1 also the skipped ones)
     #[serde(default)]
     pub done: BTreeMap<String, NaiveDate>,
+    /// occurrences skipped -> their day (shown struck through, can be unskipped)
+    #[serde(default)]
+    pub skipped: BTreeMap<String, NaiveDate>,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -176,6 +187,7 @@ impl Memory {
         // occurrences can't be booked more than 60 days back: forget older ones
         let cutoff = Local::now().date_naive() - chrono::Duration::days(crate::app::MAX_DAYS_BACK + 30);
         m.done.retain(|_, d| *d >= cutoff);
+        m.skipped.retain(|_, d| *d >= cutoff);
         m
     }
 
@@ -189,9 +201,14 @@ impl Memory {
         save_private(path, &serde_json::to_string_pretty(self)?)
     }
 
-    /// Already handled: booked, declined, or its series is skipped.
-    pub fn handled(&self, e: &CalEvent) -> bool {
-        self.done.contains_key(&e.id) || e.series.as_ref().is_some_and(|_| self.skip.contains_key(&e.key()))
+    /// Already booked: not offered again.
+    pub fn booked(&self, e: &CalEvent) -> bool {
+        self.done.contains_key(&e.id)
+    }
+
+    /// Skipped, itself or as part of a skipped series: shown struck through.
+    pub fn is_skipped(&self, e: &CalEvent) -> bool {
+        self.skipped.contains_key(&e.id) || e.series.as_ref().is_some_and(|_| self.skip.contains_key(&e.key()))
     }
 }
 
@@ -281,7 +298,7 @@ impl Outlook {
         url.query_pairs_mut()
             .append_pair("startDateTime", &iso(local_midnight(day)))
             .append_pair("endDateTime", &iso(local_midnight(day + chrono::Duration::days(1))))
-            .append_pair("$select", "id,subject,start,end,isAllDay,isCancelled,seriesMasterId,responseStatus")
+            .append_pair("$select", "id,subject,start,end,isAllDay,isCancelled,seriesMasterId,responseStatus,showAs,sensitivity")
             .append_pair("$orderby", "start/dateTime")
             .append_pair("$top", "100");
         let mut next = Some(url.to_string());
@@ -426,9 +443,15 @@ mod tests {
              "end": {"dateTime": utc(end), "timeZone": "UTC"}, "isAllDay": true, "responseStatus": {"response": "none"}},
             {"id": "c", "subject": "Declined", "start": {"dateTime": utc(start), "timeZone": "UTC"},
              "end": {"dateTime": utc(end), "timeZone": "UTC"}, "responseStatus": {"response": "declined"}},
+            {"id": "d", "subject": "Dentist", "start": {"dateTime": utc(start), "timeZone": "UTC"},
+             "end": {"dateTime": utc(end), "timeZone": "UTC"}, "showAs": "oof"},
+            {"id": "e", "subject": "Private", "start": {"dateTime": utc(start), "timeZone": "UTC"},
+             "end": {"dateTime": utc(end), "timeZone": "UTC"}, "sensitivity": "private"},
         ]});
         let evs = parse_events(&v);
-        assert_eq!(evs.len(), 3);
+        assert_eq!(evs.len(), 5);
+        assert!(evs[3].out_of_office && !evs[3].bookable(), "out of office");
+        assert!(evs[4].private && !evs[4].bookable(), "private");
         assert_eq!((evs[0].subject.as_str(), evs[0].start, evs[0].end), ("Weekly sync", start, end));
         assert_eq!(evs[0].key(), "series:S1");
         assert!(evs[0].bookable());
@@ -448,6 +471,8 @@ mod tests {
             all_day: false,
             cancelled: false,
             declined: false,
+            out_of_office: false,
+            private: false,
         };
         assert_eq!(e.hours_on(day), 1.0);
         assert_eq!(e.key(), "subject:late");
@@ -484,10 +509,12 @@ mod tests {
             all_day: false,
             cancelled: false,
             declined: false,
+            out_of_office: false,
+            private: false,
         };
-        assert!(back.handled(&ev("occ1", None)));
-        assert!(back.handled(&ev("other", Some("S2"))));
-        assert!(!back.handled(&ev("other", Some("S1"))));
+        assert!(back.booked(&ev("occ1", None)));
+        assert!(!back.booked(&ev("other", Some("S2"))) && back.is_skipped(&ev("other", Some("S2"))));
+        assert!(!back.is_skipped(&ev("other", Some("S1"))));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

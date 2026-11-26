@@ -96,6 +96,27 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
             f.render_widget(Paragraph::new(text).block(popup_block(&format!(" {} ", t!("ui.remember_q")), ACCENT)).alignment(Alignment::Center), r);
         }
         Mode::Language(sel) => draw_language(f, app, *sel, area),
+        Mode::Hours { tag, input, error } => {
+            let q = t!("hours.title", tag = tag);
+            let r = centered(area, (q.width() as u16 + 8).clamp(44, 80), 7);
+            f.render_widget(Clear, r);
+            let title = format!(" {q} ");
+            let block = popup_block(&title, ACCENT)
+                .title_bottom(Line::from(Span::styled(format!(" {} ", t!("hours.keys")), Style::new().fg(DIM))).centered());
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            let text = input.text();
+            let lines = vec![
+                Line::from(vec![Span::styled("❯ ", Style::new().fg(ACCENT)), Span::raw(text.clone())]),
+                match error {
+                    Some(e) => Line::from(Span::styled(format!("✗ {e}"), Style::new().fg(ERR))),
+                    None => Line::from(Span::styled(t!("hours.hint"), Style::new().fg(DIM))),
+                },
+            ];
+            f.render_widget(Paragraph::new(lines), inner);
+            let before: String = text.chars().take(input.cursor()).collect();
+            f.set_cursor_position(Position { x: inner.x + 2 + before.width() as u16, y: inner.y });
+        }
         Mode::Normal => {}
     }
 }

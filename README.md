@@ -82,6 +82,8 @@ Type `tag hours [note]` and press Enter:
 
 The line underneath shows what an entry will be logged as before you press Enter.
 
+A tag (or a project picked from the suggestions) without hours asks for them in a small dialog.
+
 ### Completion
 
 While you type the tag, a dropdown suggests:
@@ -147,6 +149,14 @@ calendar, and the week panel are in both.
   started without a terminal. The login link can be opened again or copied from the window.
 - **Light and dark:** the window follows the system setting. `TIMESHEET_THEME=light` or `dark`
   overrides it.
+- **Lab Digital style:**
+  - **Fonts:** Archivo, Lab Digital's body font (SIL Open Font License, see
+    `packaging/fonts/Archivo-OFL.txt`).
+  - **Colours:** deep purple and the signature green: a purple background in dark mode, and white
+    with purple text in light mode. Selections are green with purple text. All colours are tested
+    for contrast.
+- **Input field:** suggestions open in a dropdown above it. Tab takes the highlighted suggestion,
+  and ↑/↓ move through them. Esc closes the dropdown, and then clears the field.
 - **Keyboard:** everything works from the keyboard. Tab and Shift+Tab move between controls, and
   the terminal UI's shortcuts work with Cmd on macOS and Ctrl elsewhere (Cmd+P/Ctrl+P planned,
   Cmd+O/Ctrl+O calendar, Cmd+T/Ctrl+T today, Page Up/Down for days, F1 help, F2 week panel).
@@ -164,8 +174,8 @@ Timesheet speaks English, Dutch, German, French and Spanish.
 - **Default:** it follows the system's language: `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` or `LANG`,
   else the system's preferred languages (on a Mac, System Settings → Language & Region). It uses
   the first supported one, else English.
-- **Switching:** in the window, use the **Language** menu at the top. It's also on the setup and
-  login screens. F3 works in both the window and the terminal. Every language is listed in its own
+- **Switching:** in the window, use the **Language** menu at the top, which shows each language's
+  flag. It's also on the setup and login screens. F3 works in both the window and the terminal. Every language is listed in its own
   name, with **System (…)** first to follow the system again.
 - **Remembered:** the choice is kept in `~/.config/timesheet-rs/settings.json`, but not with
   `--dry-run` or `--demo`.
@@ -212,8 +222,8 @@ project and service are subtracted, and fully logged assignments aren't shown. T
 `[TAG] <assignment name>`, with the tag you use for that project, else its project number. This
 uses Simplicate's API v3 (`planning.assignment.list`) with your normal login.
 
-**^O: meetings in Outlook.** Lists the day's meetings, except all-day, cancelled and declined
-ones, and ones you already booked or skipped. For each meeting:
+**^O: meetings in Outlook.** Lists the day's meetings, except all-day, cancelled, declined,
+out-of-office and private ones, and ones you already booked. For each meeting:
 
 - **Matching:** a choice you told it to remember comes first, then a known tag in the subject
   (`Acme standup` → `ACME`; `ABC-12 refinement` → ticket `ABC-12`).
@@ -221,7 +231,8 @@ ones, and ones you already booked or skipped. For each meeting:
   remember the project: for every occurrence of a recurring meeting, or for meetings with that
   subject.
 - **Skipping (n):** skipping a recurring meeting asks whether to skip all its occurrences from
-  now on.
+  now on. Skipped meetings stay in the list, struck through. **Unskip** (`u`) offers one again, and
+  for a skipped series it offers the whole series again.
 - **Hours:** the meeting's length, in minutes. The note is `[TAG] <subject>`.
 
 These decisions are kept in `~/.config/timesheet-rs/calendar.json`. To undo one, remove its line
@@ -285,7 +296,8 @@ login with Simplicate and writes the file (mode 600) with
 An existing `[simplicate.tickets]` section (from the python tool) is still read.
 
 **Who you are comes from Simplicate.** Timesheet doesn't need your name. It asks Simplicate's MCP
-server which employee is behind the login, and shows the name Simplicate has.
+server which employee is behind the login, and shows that person's full name from Simplicate,
+including any prefix such as "van de".
 
 - **API key:** needs "MCP usage" enabled in Simplicate (Settings → API keys) for this to work.
 - **Older configs:** a `user=` line is no longer needed. It's only used when the API key can't
