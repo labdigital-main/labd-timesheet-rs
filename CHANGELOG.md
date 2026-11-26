@@ -1,5 +1,12 @@
 # timesheet
 
+## 0.6.0
+
+### Minor Changes
+
+- 55fe4e5: Book hours from your Simplicate planning (Ctrl+P) and your Outlook calendar (Ctrl+O). Both list the day's planned assignments or meetings; each is booked with a keypress or skipped. Meetings are matched to a project by a remembered choice or a tag in the subject, else you search for a project and are asked whether to remember it. Skipping a recurring meeting asks whether to skip the whole series. Outlook uses a browser login (`timesheet --outlook-login`) with read-only calendar access.
+- e287755: A side panel (on terminals at least 104 columns wide, F2 to toggle) shows the week's booked hours per project against the hours planned on it in Simplicate. Projects under plan are yellow, on plan green, over plan red, with the difference shown. Below are leave, the week's total against 40:00, and the total planned.
+
 ## 0.5.0
 
 ### Minor Changes
