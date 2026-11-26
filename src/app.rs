@@ -303,6 +303,8 @@ pub struct App {
     pub jira: HashMap<String, JiraTitle>,
     /// ticket keys to look up (sent to the Jira thread)
     pub jira_outbox: Vec<String>,
+    /// a Jira or Outlook browser login in progress: (service, login page)
+    pub login_link: Option<(String, String)>,
     /// planned assignments per day (Simplicate's capacity planner)
     pub planned: HashMap<NaiveDate, Vec<Planned>>,
     /// Outlook meetings per day
@@ -373,6 +375,7 @@ impl App {
             jira_enabled: false,
             jira: HashMap::new(),
             jira_outbox: Vec::new(),
+            login_link: None,
             planned: HashMap::new(),
             meetings: HashMap::new(),
             planned_weeks: HashMap::new(),
@@ -743,17 +746,22 @@ impl App {
                 self.jira.insert(key, t);
                 self.advance();
             }
-            jira::Event::LoginStarted => self.toast(
-                Level::Info,
-                "Jira: log in in the browser tab that just opened to see ticket titles (or quit and run `timesheet --jira-login`)",
-            ),
+            jira::Event::LoginStarted { url } => {
+                self.login_link = Some(("Jira".into(), url));
+                self.toast(
+                    Level::Info,
+                    "Jira: log in in the browser tab that just opened to see ticket titles (or quit and run `timesheet --jira-login`)",
+                )
+            }
             jira::Event::LoginDone(Ok(())) => {
+                self.login_link = None;
                 self.toast(Level::Success, "logged in to Jira");
                 // fetch again what failed for lack of a login
                 self.jira.retain(|_, t| !matches!(t, JiraTitle::Failed(_)));
                 self.prefetch();
             }
             jira::Event::LoginDone(Err(e)) => {
+                self.login_link = None;
                 self.toast(Level::Error, format!("Jira login failed: {e} — run `timesheet --jira-login` to retry"))
             }
         }

@@ -26,13 +26,15 @@ Download the archive for your platform from this repository's GitHub Releases pa
 
 | platform                         | archive                                  |
 |----------------------------------|------------------------------------------|
-| Ubuntu / any Linux, x86_64       | `timesheet-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` |
-| Ubuntu / any Linux, arm64        | `timesheet-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz` |
+| Ubuntu 20.04+ / Linux, x86_64    | `timesheet-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
+| Ubuntu 20.04+ / Linux, arm64     | `timesheet-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` |
 | macOS 11+, Apple silicon         | `timesheet-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
 | macOS 10.13+, Intel              | `timesheet-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
 
-The Linux binaries are fully static (musl, rustls with ring), so one binary runs on every Ubuntu
-release. The macOS binaries only link system libraries. On macOS, if Gatekeeper blocks the
+The Linux binaries link only glibc's core libraries (built against glibc 2.31) and need nothing
+else installed. One binary runs on Ubuntu 20.04 and newer. They include the window
+(the default), which loads X11 or Wayland and the graphics drivers when it opens, so the same
+binary runs the terminal UI on servers without a desktop. The macOS binaries only link system libraries. On macOS, if Gatekeeper blocks the
 unsigned binary, run `xattr -d com.apple.quarantine timesheet` once.
 
 Or build it yourself:
@@ -41,7 +43,8 @@ Or build it yourself:
 
 ## Usage
 
-    timesheet              # log hours
+    timesheet              # log hours (in a window)
+    timesheet --tui        # the same in the terminal (also -t)
     timesheet --dry-run    # real data, but nothing is posted, deleted or saved (also --dry, -n)
     timesheet --demo       # fake data, no network, no config needed
     timesheet --ls [TAG]   # show what TAG resolves to (or all open projects)
@@ -106,6 +109,30 @@ usual.
 - **Site:** `[jira] url` in `~/.timesheet`, default `https://labdigital.atlassian.net`. It's added to
   an existing config on the next start (not with `--dry-run`). Set `url=` (empty) to turn Jira off.
 - `--demo` never contacts Jira. `--dry-run` still reads titles, since that's read-only.
+
+### Window and terminal
+
+`timesheet` opens a window. `timesheet --tui` runs the same thing in the terminal: the week, the
+day's entries, the input line with its suggestions and preview, booking from the planning and the
+calendar, and the week panel are in both.
+
+- **Falls back to the terminal by itself:** with no desktop to show a window on (over SSH, or a
+  server without a desktop), with a terminal-only build, or when the window can't open (it says
+  why). `--gui` insists on the window instead.
+
+- **First run:** setup and the Simplicate login happen in the window, so it also works when
+  started without a terminal. The login link can be opened again or copied from the window.
+- **Light and dark:** the window follows the system setting. `TIMESHEET_THEME=light` or `dark`
+  overrides it.
+- **Keyboard:** everything works from the keyboard. Tab and Shift+Tab move between controls, and
+  the terminal UI's shortcuts work with ⌘ on macOS and Ctrl elsewhere (⌘P/Ctrl+P planned, ⌘O/Ctrl+O
+  calendar, ⌘T/Ctrl+T today, Page Up/Down for days, F1 help, F2 week panel).
+- **Screen readers:** every control has a text label for VoiceOver (macOS) and Orca (Linux).
+  Status is given in words (`under by 8:30`, `Error: …`), never by colour alone. Tests check that
+  each control has an accessible name.
+- **Builds:** the window is the `gui` feature, on by default, and in every release binary.
+  `cargo build --no-default-features` gives a terminal-only build (it can even be linked
+  statically against musl).
 
 ### Week panel
 
@@ -253,6 +280,8 @@ login Simplicate's MCP server uses; its tokens also work for API v2.
 
     cargo test
     cargo run -- --demo
+    cargo run -- --tui --demo
+    cargo build --no-default-features   # terminal only
 
 ## Releasing
 

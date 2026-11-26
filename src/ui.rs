@@ -527,7 +527,7 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect, tick: usize) {
     }
 }
 
-fn preview_line(app: &App) -> Line<'static> {
+pub(crate) fn preview_line(app: &App) -> Line<'static> {
     let dim = Style::new().fg(DIM);
     let Some(p) = app.parsed() else {
         return Line::from(vec![

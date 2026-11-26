@@ -326,7 +326,8 @@ fn issuer(tenant: &str) -> String {
 #[derive(Debug)]
 pub enum Event {
     Events { day: NaiveDate, result: Result<Vec<CalEvent>, String> },
-    LoginStarted,
+    /// a browser login started (its page, to open again or copy)
+    LoginStarted { url: String },
     LoginDone(Result<(), String>),
 }
 
@@ -374,9 +375,10 @@ pub fn spawn(mut client: Outlook) -> (Sender<NaiveDate>, Receiver<Event>) {
                 }
                 Err(FetchError::NeedsLogin) => match client.start_login() {
                     Ok(p) => {
+                        let url = p.url.clone();
                         pending = Some(p);
                         waiting.push(day);
-                        let _ = ev_tx.send(Event::LoginStarted);
+                        let _ = ev_tx.send(Event::LoginStarted { url });
                     }
                     Err(e) => {
                         let _ = ev_tx.send(Event::Events { day, result: Err(format!("Outlook login: {e:#}")) });

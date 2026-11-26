@@ -492,12 +492,18 @@ impl App {
                 }
                 self.toast(Level::Error, format!("Outlook: {e}"));
             }
-            calendar::Event::LoginStarted => self.toast(
-                Level::Info,
-                "Outlook: log in in the browser tab that just opened (or quit and run `timesheet --outlook-login`)",
-            ),
-            calendar::Event::LoginDone(Ok(())) => self.toast(Level::Success, "logged in to Outlook"),
-            calendar::Event::LoginDone(Err(e)) => self.toast(Level::Error, format!("Outlook login failed: {e}")),
+            calendar::Event::LoginStarted { url } => {
+                self.login_link = Some(("Outlook".into(), url));
+                self.toast(Level::Info, "Outlook: log in in the browser tab that just opened (or quit and run `timesheet --outlook-login`)")
+            }
+            calendar::Event::LoginDone(Ok(())) => {
+                self.login_link = None;
+                self.toast(Level::Success, "logged in to Outlook")
+            }
+            calendar::Event::LoginDone(Err(e)) => {
+                self.login_link = None;
+                self.toast(Level::Error, format!("Outlook login failed: {e}"))
+            }
         }
     }
 }

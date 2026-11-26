@@ -287,7 +287,8 @@ pub enum Event {
     /// title of a ticket: `Ok(None)` when it doesn't exist
     Title { key: String, result: Result<Option<String>, String> },
     /// a browser login started; titles follow once it's done
-    LoginStarted,
+    /// a browser login started (its page, to open again or copy)
+    LoginStarted { url: String },
     LoginDone(Result<(), String>),
 }
 
@@ -335,7 +336,7 @@ pub fn spawn(mut client: JiraClient) -> (Sender<String>, Receiver<Event>) {
 fn start(client: &JiraClient, pending: &mut Option<Pending>, ev_tx: &Sender<Event>) {
     match client.start_login() {
         Ok(p) => {
-            let _ = ev_tx.send(Event::LoginStarted);
+            let _ = ev_tx.send(Event::LoginStarted { url: p.url.clone() });
             *pending = Some(p);
         }
         Err(e) => {

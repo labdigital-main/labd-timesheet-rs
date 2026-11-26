@@ -36,4 +36,6 @@ jobs:
           key: ci-${{ runner.os }}-rust-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: ci-${{ runner.os }}-rust-${{ env.RUST_VERSION }}-
       - run: cargo test --locked
-      - run: cargo clippy --locked -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # the terminal-only build (no `gui` feature) must keep working
+      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
