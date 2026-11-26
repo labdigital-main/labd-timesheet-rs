@@ -107,6 +107,23 @@ usual.
   an existing config on the next start (not with `--dry-run`). Set `url=` (empty) to turn Jira off.
 - `--demo` never contacts Jira. `--dry-run` still reads titles, since that's read-only.
 
+### Week panel
+
+On a terminal at least 104 columns wide, a panel next to the week lists the hours booked per
+project that week, with the hours planned on it in Simplicate's capacity planner, if it's planned
+at all:
+
+    Rensa - Development Fase
+      21:30 / 30:00  −8:30
+    Tech meeting
+      3:00  not planned
+
+- **Colors:** yellow means booked under plan, green means on plan, red means over plan. Projects
+  without planning stay white.
+- **Bottom:** leave and holidays, the week's total against 40:00, and the total planned.
+- **Toggle:** F2 shows or hides the panel.
+- **Refresh:** the planning is read once per week you look at; Ctrl+R reads it again.
+
 ### Booking from your planning (^P) and your calendar (^O)
 
 Both open a list for the selected day. Each item shows what it will be booked on. Nothing is
@@ -182,6 +199,7 @@ login is kept in `~/.config/timesheet-rs/outlook-oauth.json` (mode 600); delete 
 | Ctrl+R                 | reload from Simplicate                     |
 | Ctrl+P                 | book what's planned for the day            |
 | Ctrl+O                 | book the day's Outlook meetings            |
+| F2                     | show / hide the week panel                 |
 | F1                     | help                                       |
 | Esc / Ctrl+C           | cancel / quit                              |
 

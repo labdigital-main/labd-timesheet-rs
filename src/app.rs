@@ -155,6 +155,51 @@ impl Picker {
     }
 }
 
+// ---------------------------------------------------------------- week breakdown
+
+/// One project in the side panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectRow {
+    pub id: String,
+    pub name: String,
+    pub booked: f64,
+    /// hours planned on it this week; None: not planned
+    pub planned: Option<f64>,
+}
+
+/// How a project's booked hours compare to its planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Balance {
+    NotPlanned,
+    Under,
+    OnPlan,
+    Over,
+}
+
+impl ProjectRow {
+    pub fn balance(&self) -> Balance {
+        match self.planned {
+            None => Balance::NotPlanned,
+            Some(p) if self.booked > p + 0.009 => Balance::Over,
+            Some(p) if self.booked < p - 0.009 => Balance::Under,
+            Some(_) => Balance::OnPlan,
+        }
+    }
+}
+
+/// The side panel: booked per project against the planning, leave, totals.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Breakdown {
+    pub rows: Vec<ProjectRow>,
+    /// leave and holidays per kind
+    pub leave: Vec<(String, f64)>,
+    /// everything booked this week, leave included
+    pub booked: f64,
+    /// everything planned this week; None while unknown
+    pub planned: Option<f64>,
+    pub planning_failed: bool,
+}
+
 // ---------------------------------------------------------------- state
 
 #[derive(Debug, Clone)]
@@ -262,6 +307,12 @@ pub struct App {
     pub planned: HashMap<NaiveDate, Vec<Planned>>,
     /// Outlook meetings per day
     pub meetings: HashMap<NaiveDate, Vec<CalEvent>>,
+    /// planned assignments per week (by Monday), hours for the whole week
+    pub planned_weeks: HashMap<NaiveDate, Vec<Planned>>,
+    /// weeks whose planning couldn't be read (the panel says so)
+    pub planning_failed: HashSet<NaiveDate>,
+    /// show the side panel (F2), on terminals wide enough
+    pub panel: bool,
     /// the Outlook calendar is available
     pub cal_enabled: bool,
     /// days to read from the calendar (sent to the calendar thread)
@@ -286,6 +337,7 @@ fn job_key(job: &Job) -> String {
         Job::Delete { id } => format!("delete:{id}"),
         Job::OpenProjects { .. } => "open_projects".into(),
         Job::Planning { date, .. } => format!("planning:{date}"),
+        Job::PlannedWeek { monday, .. } => format!("planned_week:{monday}"),
         Job::SetConfig(_) => "config".into(),
     }
 }
@@ -323,6 +375,9 @@ impl App {
             jira_outbox: Vec::new(),
             planned: HashMap::new(),
             meetings: HashMap::new(),
+            planned_weeks: HashMap::new(),
+            planning_failed: HashSet::new(),
+            panel: true,
             cal_enabled: false,
             cal_outbox: Vec::new(),
             cal_memory: calendar::Memory::default(),
@@ -448,6 +503,11 @@ impl App {
                 self.planned.insert(date, planned);
                 self.try_open_review();
             }
+            Event::PlannedWeek { monday, planned } => {
+                self.inflight.remove(&format!("planned_week:{monday}"));
+                self.planning_failed.remove(&monday);
+                self.planned_weeks.insert(monday, planned);
+            }
             Event::Lookup { tag, result } => {
                 self.inflight.remove(&format!("lookup:{tag}"));
                 // prefetch services when the match is unambiguous
@@ -525,6 +585,12 @@ impl App {
                         self.busy = None;
                         self.toast(Level::Error, format!("reading your planning failed: {error}"));
                     }
+                    // the panel shows booked hours only, and says why
+                    JobKind::PlannedWeek => {
+                        if let Job::PlannedWeek { monday, .. } = job {
+                            self.planning_failed.insert(monday);
+                        }
+                    }
                     JobKind::Delete => {
                         self.busy = None;
                         self.toast(Level::Error, format!("delete failed: {error}"));
@@ -558,9 +624,58 @@ impl App {
     fn load_week(&mut self, force: bool) {
         let Some(emp) = &self.employee else { return };
         let monday = self.monday();
+        let employee_id = emp.id.clone();
         if force || !self.weeks.contains_key(&monday) {
-            let employee_id = emp.id.clone();
-            self.send(Job::Week { employee_id, monday });
+            self.send(Job::Week { employee_id: employee_id.clone(), monday });
+        }
+        // the planning doesn't change by logging hours: read it once per week (^R reloads)
+        if !self.planned_weeks.contains_key(&monday) && !self.planning_failed.contains(&monday) {
+            self.send(Job::PlannedWeek { employee_id, monday });
+        }
+    }
+
+    /// Booked hours per project in the selected week, against what's planned on them.
+    pub fn week_breakdown(&self) -> Breakdown {
+        let monday = self.monday();
+        let mut rows: Vec<ProjectRow> = Vec::new();
+        let mut leave: Vec<(String, f64)> = Vec::new();
+        let mut booked = 0.0;
+        let row = |rows: &mut Vec<ProjectRow>, id: &str, name: &str| -> usize {
+            match rows.iter().position(|r| r.id == id) {
+                Some(i) => i,
+                None => {
+                    rows.push(ProjectRow { id: id.to_string(), name: name.to_string(), booked: 0.0, planned: None });
+                    rows.len() - 1
+                }
+            }
+        };
+        for h in self.week_hours().into_iter().flatten() {
+            booked += h.hours;
+            if h.is_leave() {
+                let label = h.hourtype.as_ref().map(|t| t.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| "leave".into());
+                match leave.iter_mut().find(|(l, _)| *l == label) {
+                    Some((_, n)) => *n += h.hours,
+                    None => leave.push((label, h.hours)),
+                }
+                continue;
+            }
+            let Some(p) = &h.project else { continue };
+            let i = row(&mut rows, &p.id, &p.name);
+            rows[i].booked += h.hours;
+        }
+        let planned = self.planned_weeks.get(&monday);
+        for p in planned.into_iter().flatten() {
+            let name = self.open_projects.iter().find(|x| x.id == p.project_id).map(|x| x.name.clone()).unwrap_or_else(|| p.name.clone());
+            let i = row(&mut rows, &p.project_id, &name);
+            *rows[i].planned.get_or_insert(0.0) += p.hours;
+        }
+        rows.sort_by(|a, b| b.booked.total_cmp(&a.booked).then(b.planned.unwrap_or(0.0).total_cmp(&a.planned.unwrap_or(0.0))));
+        Breakdown {
+            rows,
+            leave,
+            booked,
+            planned: planned.map(|v| v.iter().map(|p| p.hours).sum()),
+            planning_failed: self.planning_failed.contains(&monday),
         }
     }
 
@@ -1165,6 +1280,8 @@ impl App {
             self.services.clear();
             self.planned.clear();
             self.meetings.clear();
+            self.planned_weeks.clear();
+            self.planning_failed.clear();
             self.send(Job::OpenProjects { date: self.today });
             self.weeks.retain(|k, _| *k == monday_of(self.date));
             self.load_week(true);
@@ -1345,6 +1462,7 @@ impl App {
                 }
             }
             KeyCode::F(1) => self.mode = Mode::Help,
+            KeyCode::F(2) => self.panel = !self.panel,
             KeyCode::Char('?') if self.input.is_empty() => self.mode = Mode::Help,
             KeyCode::PageUp => self.set_date(self.date - Duration::days(1)),
             KeyCode::PageDown => self.set_date(self.date + Duration::days(1)),
@@ -1851,7 +1969,7 @@ mod tests {
             fn hours(&mut self, e: &str, f: NaiveDate, t: NaiveDate) -> anyhow::Result<Vec<Hour>> { self.0.hours(e, f, t) }
             fn post_hours(&mut self, _: &serde_json::Value) -> anyhow::Result<serde_json::Value> { anyhow::bail!("HTTP 400") }
             fn delete_hours(&mut self, id: &str) -> anyhow::Result<()> { self.0.delete_hours(id) }
-            fn planning(&mut self, e: &str, d: NaiveDate) -> anyhow::Result<Vec<Planned>> { self.0.planning(e, d) }
+            fn planning(&mut self, e: &str, f: NaiveDate, t: NaiveDate) -> anyhow::Result<Vec<Planned>> { self.0.planning(e, f, t) }
         }
         let mut b = FakeBackend::demo();
         b.delay = None;
@@ -1993,6 +2111,46 @@ mod tests {
 
     fn review(h: &Harness) -> &Review {
         h.app.review.as_ref().expect("review open")
+    }
+
+    #[test]
+    fn week_breakdown_against_the_planning() {
+        let mut h = Harness::new();
+        let b = h.app.week_breakdown();
+        // the demo plans Rensa 6:00 and Acme O&O 1:30 every weekday
+        let get = |b: &Breakdown, id: &str| b.rows.iter().find(|r| r.id == id).cloned().unwrap();
+        let rensa = get(&b, "project:rensa");
+        assert_eq!(rensa.planned, Some(30.0));
+        assert_eq!(rensa.balance(), if rensa.booked < 30.0 { Balance::Under } else { Balance::Over });
+        assert_eq!(get(&b, "project:tech").balance(), Balance::NotPlanned);
+        assert_eq!(b.planned, Some(37.5));
+        let week_total: f64 = h.app.week_hours().unwrap().iter().map(|x| x.hours).sum();
+        assert_eq!(b.booked, week_total);
+        assert_eq!(b.rows.iter().map(|r| r.booked).sum::<f64>() + b.leave.iter().map(|l| l.1).sum::<f64>(), week_total);
+        // sorted by hours booked
+        assert!(b.rows.windows(2).all(|w| w[0].booked >= w[1].booked));
+
+        // a planned project without any hours yet still shows, and balances move with bookings
+        h.backend.planned.push(crate::api::Planned { project_id: "project:intern".into(), hours: 1.0, ..Default::default() });
+        h.app.refresh();
+        h.pump();
+        let intern = get(&h.app.week_breakdown(), "project:intern");
+        assert_eq!((intern.booked, intern.planned, intern.balance()), (0.0, Some(5.0), Balance::Under));
+        assert_eq!(intern.name, "Internal");
+        let row = |booked: f64, planned: Option<f64>| ProjectRow { id: String::new(), name: String::new(), booked, planned };
+        assert_eq!(row(5.0, Some(5.0)).balance(), Balance::OnPlan);
+        assert_eq!(row(5.5, Some(5.0)).balance(), Balance::Over);
+
+        // planning unavailable: booked hours only
+        let mut h = Harness::new();
+        let monday = h.app.monday();
+        h.app.planned_weeks.remove(&monday);
+        h.app.planning_failed.insert(monday);
+        let b = h.app.week_breakdown();
+        assert!(b.planning_failed && b.planned.is_none() && b.rows.iter().all(|r| r.planned.is_none()));
+        // F2 toggles the panel
+        h.key(KeyCode::F(2));
+        assert!(!h.app.panel);
     }
 
     #[test]

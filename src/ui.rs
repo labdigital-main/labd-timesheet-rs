@@ -1,6 +1,6 @@
 //! Rendering.
 
-use crate::app::{App, DAY_TARGET, JiraTitle, Level, Mode, Picker};
+use crate::app::{App, Balance, DAY_TARGET, JiraTitle, Level, Mode, Picker};
 use crate::review::{Review, Status};
 use crate::hours::fmt_hm;
 use chrono::{Datelike, Duration, NaiveDate};
@@ -23,14 +23,17 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 pub fn draw(f: &mut Frame, app: &App, tick: usize) {
     let area = f.area();
-    let [header, week, entries, input, footer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(5),
-        Constraint::Min(4),
-        Constraint::Length(4),
-        Constraint::Length(1),
-    ])
-    .areas(area);
+    let [header, middle, input, footer] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(9), Constraint::Length(4), Constraint::Length(1)]).areas(area);
+    // side panel: booked per project against the planning (F2), when there's room
+    let left = if app.panel && area.width >= PANEL_MIN_WIDTH {
+        let [left, panel] = Layout::horizontal([Constraint::Min(60), Constraint::Length(PANEL_WIDTH)]).areas(middle);
+        draw_panel(f, app, panel);
+        left
+    } else {
+        middle
+    };
+    let [week, entries] = Layout::vertical([Constraint::Length(5), Constraint::Min(4)]).areas(left);
 
     draw_header(f, app, header);
     draw_week(f, app, week, tick);
@@ -128,6 +131,112 @@ fn draw_review(f: &mut Frame, rv: &Review, area: Rect) {
     let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED)).highlight_symbol("▌");
     let mut state = ListState::default().with_selected(Some(rv.selected));
     f.render_stateful_widget(list, inner, &mut state);
+}
+
+/// The panel is shown from this terminal width on.
+pub const PANEL_MIN_WIDTH: u16 = 104;
+const PANEL_WIDTH: u16 = 36;
+
+fn signed_hm(h: f64) -> String {
+    format!("{}{}", if h < 0.0 { "−" } else { "+" }, fmt_hm(h.abs()))
+}
+
+/// `text` cut to `width` columns, with `…` when cut.
+fn fit(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        if out.width() + c.to_string().width() + 1 > width {
+            break;
+        }
+        out.push(c);
+    }
+    format!("{out}…")
+}
+
+fn draw_panel(f: &mut Frame, app: &App, area: Rect) {
+    let b = app.week_breakdown();
+    let legend = Line::from(vec![
+        Span::styled(" under", Style::new().fg(WARN)),
+        Span::styled(" · ", Style::new().fg(DIM)),
+        Span::styled("on plan", Style::new().fg(OK)),
+        Span::styled(" · ", Style::new().fg(DIM)),
+        Span::styled("over ", Style::new().fg(ERR)),
+    ]);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(DIM))
+        .title(Span::styled(format!(" week {} by project ", app.date.iso_week().week()), Style::new().fg(ACCENT).bold()))
+        .title_bottom(legend.centered())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let w = inner.width as usize;
+
+    // totals at the bottom
+    let mut foot: Vec<Line> = vec![Line::from(Span::styled("─".repeat(w), Style::new().fg(DIM)))];
+    for (label, h) in &b.leave {
+        foot.push(two_cols(&fit(label, w.saturating_sub(7)), Span::styled(fmt_hm(*h), Style::new().fg(LEAVE)), w));
+    }
+    let target = DAY_TARGET * 5.0;
+    let total_style = if b.booked >= target - 0.01 { Style::new().fg(OK).bold() } else { Style::new().bold() };
+    foot.push(two_cols("booked", Span::styled(format!("{} / {}", fmt_hm(b.booked), fmt_hm(target)), total_style), w));
+    let planned = match (b.planned, b.planning_failed) {
+        (Some(p), _) if p > 0.0 => Span::styled(fmt_hm(p), Style::new().fg(Color::White)),
+        (Some(_), _) => Span::styled("nothing", Style::new().fg(DIM)),
+        (None, true) => Span::styled("unavailable", Style::new().fg(DIM)),
+        (None, false) => Span::styled("…", Style::new().fg(DIM)),
+    };
+    foot.push(two_cols("planned", planned, w));
+
+    let room = (inner.height as usize).saturating_sub(foot.len());
+    // two lines per project when they fit, else one
+    let roomy = b.rows.len() * 2 <= room;
+    let mut lines: Vec<Line> = Vec::new();
+    for r in &b.rows {
+        let color = match r.balance() {
+            Balance::NotPlanned => Color::White,
+            Balance::Under => WARN,
+            Balance::OnPlan => OK,
+            Balance::Over => ERR,
+        };
+        let numbers = match r.planned {
+            Some(p) => format!("{} / {}", fmt_hm(r.booked), fmt_hm(p)),
+            None => fmt_hm(r.booked),
+        };
+        if roomy {
+            lines.push(Line::from(Span::styled(fit(&r.name, w), Style::new().fg(Color::White))));
+            let mut spans = vec![Span::styled(format!("  {numbers}"), Style::new().fg(color).bold())];
+            match r.planned {
+                Some(p) if r.balance() != Balance::OnPlan => spans.push(Span::styled(format!("  {}", signed_hm(r.booked - p)), Style::new().fg(color))),
+                Some(_) => spans.push(Span::styled("  ✓", Style::new().fg(OK))),
+                None => spans.push(Span::styled("  not planned", Style::new().fg(DIM))),
+            }
+            lines.push(Line::from(spans));
+        } else {
+            let name = fit(&r.name, w.saturating_sub(numbers.width() + 1));
+            lines.push(two_cols(&name, Span::styled(numbers, Style::new().fg(color).bold()), w));
+        }
+    }
+    if b.rows.is_empty() {
+        lines.push(Line::from(Span::styled("nothing booked yet", Style::new().fg(DIM))));
+    }
+    if lines.len() > room {
+        let hidden = lines.len() - room + 1;
+        lines.truncate(room.saturating_sub(1));
+        lines.push(Line::from(Span::styled(format!("… {hidden} more lines (widen or heighten)"), Style::new().fg(DIM))));
+    }
+    lines.resize(room, Line::raw(""));
+    lines.extend(foot);
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// `left` and `right` on one line, `right` flush with the edge.
+fn two_cols(left: &str, right: Span<'static>, width: usize) -> Line<'static> {
+    let gap = width.saturating_sub(left.width() + right.content.width()).max(1);
+    Line::from(vec![Span::styled(left.to_string(), Style::new().fg(DIM)), Span::raw(" ".repeat(gap)), right])
 }
 
 fn popup_block(title: &str, color: Color) -> Block<'_> {
@@ -690,11 +799,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         k("⇥  ↑↓", "complete tag or project (dropdown)"),
         k("tag/service …", "log on a specific service, e.g. rensa/hosting 1"),
         k("^P  ^O", "book the day's planning / Outlook meetings"),
-        Line::raw(""),
+        k("F2", "side panel: booked per project vs. planned"),
         h("hours"),
         k("1  1.30  1:30", "1h · 1h30 · 1h30"),
         k(".20  20  90m", "20 min · 20 min · 1h30   (1.5 = 1h05)"),
-        Line::raw(""),
         h("navigation"),
         k("PgUp PgDn  ⌥←→", "previous / next day"),
         k("⌥↑ ⌥↓", "previous / next week"),
@@ -802,6 +910,33 @@ mod tests {
         if std::env::var("DUMP").is_ok() {
             println!("{s}");
         }
+    }
+
+    #[test]
+    fn renders_the_side_panel_when_wide() {
+        let (mut app, _) = app();
+        let s = dump(&app, 120, 30);
+        if std::env::var("DUMP").is_ok() {
+            println!("{s}");
+        }
+        assert!(s.contains("by project") && s.contains("booked") && s.contains("planned"), "{s}");
+        assert!(s.contains("Rensa - Development Fase"), "{s}");
+        // too narrow, or turned off with F2: no panel
+        assert!(!dump(&app, 100, 30).contains("by project"));
+        app.panel = false;
+        assert!(!dump(&app, 120, 30).contains("by project"));
+        app.panel = true;
+        // short terminal: one line per project
+        let s = dump(&app, 120, 18);
+        assert!(s.contains("by project"), "{s}");
+    }
+
+    #[test]
+    fn help_fits_80x24() {
+        let (mut app, _) = app();
+        app.mode = Mode::Help;
+        let s = dump(&app, 80, 24);
+        assert!(s.contains("cancel / quit") && s.contains("F2"), "{s}");
     }
 
     #[test]

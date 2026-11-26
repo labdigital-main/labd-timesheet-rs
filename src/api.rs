@@ -172,10 +172,16 @@ pub struct Planned {
     pub hours: f64,
 }
 
-/// Rows of a v3 `planning.assignment.list` answer (grouped by day) planned on
-/// `date` for `employee_id` (checked here too, not only by the server's filter).
-pub fn parse_planning(v: &Value, date: NaiveDate, employee_id: &str) -> Vec<Planned> {
-    let day = date.format("%Y-%m-%d").to_string();
+/// Rows of a v3 `planning.assignment.list` answer (grouped by day) planned in
+/// `[from, to)` for `employee_id` (checked here too, not only by the server's
+/// filter), with their hours in that range.
+pub fn parse_planning(v: &Value, from: NaiveDate, to: NaiveDate, employee_id: &str) -> Vec<Planned> {
+    let in_range = |p: &Value| {
+        p.get("start")
+            .and_then(Value::as_str)
+            .and_then(|s| NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok())
+            .is_some_and(|d| d >= from && d < to)
+    };
     let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
     let data = v.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
     data.iter()
@@ -189,7 +195,7 @@ pub fn parse_planning(v: &Value, date: NaiveDate, employee_id: &str) -> Vec<Plan
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter(|p| p.get("start").and_then(Value::as_str).and_then(|s| s.get(..10)) == Some(day.as_str()))
+                .filter(|p| in_range(p))
                 .filter_map(|p| p.get("hours").and_then(Value::as_f64))
                 .sum();
             let project_id = s(&a["projectId"]);
@@ -242,8 +248,8 @@ pub trait Backend: Send {
     fn hours(&mut self, employee_id: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Hour>>;
     fn post_hours(&mut self, body: &Value) -> Result<Value>;
     fn delete_hours(&mut self, id: &str) -> Result<()>;
-    /// What's planned for the employee on `date`.
-    fn planning(&mut self, employee_id: &str, date: NaiveDate) -> Result<Vec<Planned>>;
+    /// What's planned for the employee in `[from, to)`, hours summed over the range.
+    fn planning(&mut self, employee_id: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Planned>>;
 }
 
 /// `https://x.simplicate.nl/api/v2` -> `https://x.simplicate.app/api/v3`
@@ -456,10 +462,10 @@ impl Backend for HttpBackend {
         Ok(())
     }
 
-    fn planning(&mut self, employee_id: &str, date: NaiveDate) -> Result<Vec<Planned>> {
+    fn planning(&mut self, employee_id: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Planned>> {
         const PER_PAGE: usize = 30;
         let url = format!("{}/planning.assignment.list", v3_base(&self.cfg.url)?);
-        let (start, end) = (date.format("%Y-%m-%d").to_string(), (date + chrono::Duration::days(1)).format("%Y-%m-%d").to_string());
+        let (start, end) = (from.format("%Y-%m-%d").to_string(), to.format("%Y-%m-%d").to_string());
         let mut out = Vec::new();
         for page in 1.. {
             let query = q(&[
@@ -472,7 +478,7 @@ impl Backend for HttpBackend {
             ]);
             let body = self.send_url(reqwest::Method::GET, &url, true, &|rb| rb.query(&query))?;
             let n = body.get("data").and_then(Value::as_array).map_or(0, Vec::len);
-            out.extend(parse_planning(&body, date, employee_id));
+            out.extend(parse_planning(&body, from, to, employee_id));
             if n < PER_PAGE || page >= 20 {
                 break;
             }
@@ -666,10 +672,17 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
-    /// The same plan every day.
-    fn planning(&mut self, _employee_id: &str, _date: NaiveDate) -> Result<Vec<Planned>> {
+    /// The same plan every day (one day), or every weekday (longer ranges).
+    fn planning(&mut self, _employee_id: &str, from: NaiveDate, to: NaiveDate) -> Result<Vec<Planned>> {
+        use chrono::Datelike;
         self.nap();
-        Ok(self.planned.clone())
+        let days = (to - from).num_days();
+        let n = if days <= 1 {
+            1
+        } else {
+            (0..days).filter(|i| (from + chrono::Duration::days(*i)).weekday().number_from_monday() <= 5).count()
+        };
+        Ok(self.planned.iter().map(|p| Planned { hours: p.hours * n as f64, ..p.clone() }).collect())
     }
 }
 
@@ -692,7 +705,8 @@ mod tests {
             row("a3", "employee:me", 0.0, true),     // nothing on this day
             row("a4", "employee:me", 1.0, false),    // still to plan
         ]});
-        let got = parse_planning(&v, day, "employee:me");
+        let got = parse_planning(&v, day, day + chrono::Duration::days(1), "employee:me");
+        assert!(parse_planning(&v, day + chrono::Duration::days(1), day + chrono::Duration::days(8), "employee:me").is_empty());
         assert_eq!(got.len(), 1);
         assert_eq!(got[0], Planned {
             id: "a1".into(), name: "Sprint".into(), project_id: "project:p".into(),
