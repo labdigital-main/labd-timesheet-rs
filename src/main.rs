@@ -25,7 +25,7 @@ use std::time::Duration;
 
 
 const HELP: &str = "\
-timesheet — quick encoding of hours in Simplicate
+Lazy (Log Automatically, Zero Yawns) — quick encoding of hours in Simplicate
 
 Opens a window; in a terminal without a desktop (e.g. over SSH) or with
 --tui it runs in the terminal instead.
@@ -51,7 +51,7 @@ OPTIONS:
     --outlook-login
                 log in to Outlook (Microsoft) in the browser, printing the link
     --install-desktop
-                Linux: add Timesheet to the application menu (this user)
+                Linux: add Lazy (timesheet) to the application menu (this user)
     --whoami    show which Simplicate employee your login belongs to
     -h, --help  show this help
 
@@ -302,7 +302,7 @@ fn install_desktop_entry() -> Result<()> {
     std::fs::write(&icon, gui::ICON_PNG).with_context(|| format!("cannot write {}", icon.display()))?;
     let text = desktop_entry(&exe.to_string_lossy());
     std::fs::write(&entry, text).with_context(|| format!("cannot write {}", entry.display()))?;
-    println!("added Timesheet to the application menu:\n  {}\n  {}", entry.display(), icon.display());
+    println!("added Lazy to the application menu:\n  {}\n  {}", entry.display(), icon.display());
     println!("it starts {} — run this again if you move that file", exe.display());
     Ok(())
 }
@@ -317,7 +317,7 @@ fn desktop_entry(exe: &str) -> String {
         format!("\"{}\"", exe.replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$"))
     };
     format!(
-        "[Desktop Entry]\nType=Application\nName=Timesheet\nGenericName=Time registration\n\
+        "[Desktop Entry]\nType=Application\nName=Lazy\nGenericName=Log Automatically, Zero Yawns\n\
          Comment=Log your hours in Simplicate\nExec={quoted} --gui\nIcon=timesheet\nTerminal=false\n\
          Categories=Office;ProjectManagement;\nKeywords=hours;time;Simplicate;\nStartupWMClass=timesheet\n"
     )

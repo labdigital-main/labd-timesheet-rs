@@ -311,7 +311,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         None if app.init_error => Span::styled(format!("  {}", t!("ui.offline")), Style::new().fg(ERR)),
         None => Span::styled(format!("  {}", t!("ui.connecting")), Style::new().fg(DIM)),
     };
-    let mut left = vec![Span::styled(" ◷ timesheet ", Style::new().fg(Color::Black).bg(ACCENT).bold()), who];
+    let mut left = vec![Span::styled(" ◷ Lazy ", Style::new().fg(Color::Black).bg(ACCENT).bold()), who];
     if app.dry_run {
         left.push(Span::styled("  DRY-RUN ", Style::new().fg(Color::Black).bg(WARN).bold()));
     }

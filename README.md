@@ -1,7 +1,11 @@
-# timesheet-rs
+# Lazy — Log Automatically, Zero Yawns
 
-A fast terminal UI for logging hours in Simplicate. It is a Rust/ratatui rewrite of
-[labd-timesheet](https://github.com/labdigital-main/labd-timesheet) and reads the same `~/.timesheet` config.
+**Lazy** logs your hours in Simplicate: in a window, or in the terminal. It books from your planning
+and your Outlook calendar, and shows Jira ticket titles. It is a Rust rewrite of
+[labd-timesheet](https://github.com/labdigital-main/labd-timesheet) and reads the same
+`~/.timesheet` config.
+
+The command is still `timesheet`. On a Mac the app is **Lazy**, in Applications.
 
 ```
  ◷ timesheet   Jane Doe                         Thursday 12 November 2026  today
@@ -25,7 +29,7 @@ Download from this repository's GitHub Releases page.
 
 ### macOS
 
-Download `Timesheet-X.Y.Z.pkg` and double-click it. The installer puts **Timesheet** in
+Download `Lazy-X.Y.Z.pkg` and double-click it. The installer puts **Lazy** in
 Applications and the `timesheet` command in `/usr/local/bin`, for the terminal UI. One package works
 on Apple silicon and Intel Macs, macOS 10.13 and newer.
 
@@ -33,10 +37,10 @@ The installer isn't signed by Apple yet, so the first time macOS says it can't c
 
 1. Click **Done** (not "Move to Trash").
 2. Open **System Settings → Privacy & Security**, scroll down to the message about
-   `Timesheet-X.Y.Z.pkg`, and click **Open Anyway**.
+   `Lazy-X.Y.Z.pkg`, and click **Open Anyway**.
 3. Confirm, and the installer starts. Updates install the same way.
 
-To uninstall, delete Timesheet from Applications and run `sudo rm /usr/local/bin/timesheet`.
+To uninstall, delete Lazy from Applications and run `sudo rm /usr/local/bin/timesheet`.
 
 ### Linux
 
@@ -48,7 +52,7 @@ Download the archive for your machine, unpack it, and put `timesheet` on your `P
 | Ubuntu 20.04+ / Linux, x86_64    | `timesheet-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
 | Ubuntu 20.04+ / Linux, arm64     | `timesheet-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` |
 
-Then run `timesheet --install-desktop` once to add Timesheet, with its icon, to your desktop's
+Then run `timesheet --install-desktop` once to add Lazy, with its icon, to your desktop's
 application menu.
 
 The Linux binaries link only glibc's core libraries (built against glibc 2.31) and need nothing
@@ -169,7 +173,7 @@ calendar, and the week panel are in both.
 
 ### Languages
 
-Timesheet speaks English, Dutch, German, French and Spanish.
+Lazy speaks English, Dutch, German, French and Spanish.
 
 - **Default:** it follows the system's language: `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` or `LANG`,
   else the system's preferred languages (on a Mac, System Settings → Language & Region). It uses
@@ -295,7 +299,7 @@ login with Simplicate and writes the file (mode 600) with
 `url=https://labdigital.simplicate.nl/api/v2` and empty `project_aliases` and `project_numbers` sections.
 An existing `[simplicate.tickets]` section (from the python tool) is still read.
 
-**Who you are comes from Simplicate.** Timesheet doesn't need your name. It asks Simplicate's MCP
+**Who you are comes from Simplicate.** Lazy doesn't need your name. It asks Simplicate's MCP
 server which employee is behind the login, and shows that person's full name from Simplicate,
 including any prefix such as "van de".
 

@@ -4,5 +4,11 @@
 # owner and permissions.
 set -e
 mkdir -p /usr/local/bin
-ln -sfn /Applications/Timesheet.app/Contents/MacOS/timesheet /usr/local/bin/timesheet
+ln -sfn /Applications/Lazy.app/Contents/MacOS/timesheet /usr/local/bin/timesheet
+# The app was called Timesheet before 1.1: remove that copy (same app, so only
+# when it is ours), so there aren't two.
+old=/Applications/Timesheet.app
+if [ -d "$old" ] && [ "$(defaults read "$old/Contents/Info" CFBundleIdentifier 2>/dev/null)" = "nl.labdigital.timesheet" ]; then
+  rm -rf "$old"
+fi
 exit 0

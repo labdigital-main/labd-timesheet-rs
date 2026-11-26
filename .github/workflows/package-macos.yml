@@ -58,14 +58,14 @@ jobs:
           sudo mkdir -p /usr/local/bin
           sudo chown "$(id -un)" /usr/local/bin
           before=$(stat -f '%N %Su:%Sg %Sp' /Applications /usr/local /usr/local/bin)
-          sudo installer -pkg dist/Timesheet-*.pkg -target /
+          sudo installer -pkg dist/Lazy-*.pkg -target /
           after=$(stat -f '%N %Su:%Sg %Sp' /Applications /usr/local /usr/local/bin)
           echo "$after"
           [ "$before" = "$after" ] || { echo "the installer changed shared folders:"; echo "before: $before"; exit 1; }
-          test -x /Applications/Timesheet.app/Contents/MacOS/timesheet
-          codesign --verify --strict --verbose=2 /Applications/Timesheet.app
-          lipo -archs /Applications/Timesheet.app/Contents/MacOS/timesheet | tee /dev/stderr | grep -q x86_64
-          lipo -archs /Applications/Timesheet.app/Contents/MacOS/timesheet | grep -q arm64
+          test -x /Applications/Lazy.app/Contents/MacOS/timesheet
+          codesign --verify --strict --verbose=2 /Applications/Lazy.app
+          lipo -archs /Applications/Lazy.app/Contents/MacOS/timesheet | tee /dev/stderr | grep -q x86_64
+          lipo -archs /Applications/Lazy.app/Contents/MacOS/timesheet | grep -q arm64
           # the terminal command
           ls -l /usr/local/bin/timesheet
           /usr/local/bin/timesheet --version
@@ -73,15 +73,15 @@ jobs:
       - name: Open the app (as Finder does)
         run: |
           # no ~/.timesheet on the runner: the window shows the first-run setup
-          open -a /Applications/Timesheet.app
+          open -a /Applications/Lazy.app
           sleep 15
-          pgrep -fl "Timesheet.app/Contents/MacOS/timesheet" || { echo "the app didn't stay open"; log show --last 2m --predicate 'process == "timesheet"' | tail -40; exit 1; }
+          pgrep -fl "Lazy.app/Contents/MacOS/timesheet" || { echo "the app didn't stay open"; log show --last 2m --predicate 'process == "timesheet"' | tail -40; exit 1; }
           mkdir -p shots
           screencapture -x shots/timesheet-app.png || true
-          pkill -f "Timesheet.app/Contents/MacOS/timesheet" || true
+          pkill -f "Lazy.app/Contents/MacOS/timesheet" || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Timesheet-pkg
+          name: Lazy-pkg
           path: |
             dist/*.pkg
             shots/*.png

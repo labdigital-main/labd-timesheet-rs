@@ -186,7 +186,7 @@ fn print_plain(text: &str) -> Result<()> {
 fn show_login_link(url: &str) -> Result<()> {
     crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen)?;
     print_plain(&format!(
-        "\n  ◷ timesheet · {}\n\n           {}\n\n         {url}\n\n           c {}    esc {}        {}\n\n",
+        "\n  ◷ Lazy · {}\n\n           {}\n\n         {url}\n\n           c {}    esc {}        {}\n\n",
         t!("setup.login_title"),
         t!("setup.login_link_hint"),
         t!("setup.copy_link"),
@@ -307,7 +307,7 @@ fn draw(f: &mut ratatui::Frame, form: &Form, path: &Path) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
-        .title(Span::styled(format!(" ◷ timesheet · {} ", t!("setup.title")), Style::new().fg(ACCENT).bold()))
+        .title(Span::styled(format!(" ◷ Lazy · {} ", t!("setup.title")), Style::new().fg(ACCENT).bold()))
         .padding(Padding::new(2, 2, 1, 0));
     let inner = block.inner(r);
     f.render_widget(block, r);

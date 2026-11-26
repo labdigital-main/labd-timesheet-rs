@@ -21,7 +21,7 @@ use eframe::egui::{self, Color32, Key, RichText};
 pub fn run(demo: bool, dry_run: bool) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Timesheet")
+            .with_title("Lazy")
             .with_app_id("timesheet")
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([760.0, 520.0])
@@ -29,7 +29,7 @@ pub fn run(demo: bool, dry_run: bool) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Timesheet",
+        "Lazy",
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_theme(theme());
@@ -43,6 +43,9 @@ pub fn run(demo: bool, dry_run: bool) -> Result<()> {
     )
     .map_err(|e| anyhow!("{}", t!("gui.cannot_open", error = e)))
 }
+
+/// The app's name, in full.
+pub const TAGLINE: &str = "Log Automatically, Zero Yawns";
 
 /// The app icon (also used for the Linux menu entry).
 pub const ICON_PNG: &[u8] = include_bytes!("../packaging/icon-256.png");
@@ -752,7 +755,7 @@ impl Gui {
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Timesheet");
+            ui.heading("Lazy").on_hover_text(TAGLINE);
             match &self.app.employee {
                 Some(e) => ui.label(&e.name),
                 None if self.app.init_error => ui.colored_label(tone(ui, Tone::Err), t!("gui.offline")),

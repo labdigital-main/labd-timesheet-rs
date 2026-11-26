@@ -487,7 +487,7 @@ fn handle_callback(mut stream: TcpStream, state: &str, issuer: &str, name: &str)
     let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
     if q.get("state").map(String::as_str) != Some(state) {
         // an old login tab or a stray request: not ours, keep waiting
-        let page = "<!doctype html><meta charset=utf-8><title>timesheet</title>\
+        let page = "<!doctype html><meta charset=utf-8><title>Lazy</title>\
                     <body style=\"font:16px system-ui;margin:4em auto;max-width:32em;text-align:center\">\
                     <p>This login link is out of date. Use the tab timesheet opened most recently.</p></body>";
         let _ = write!(
@@ -503,9 +503,9 @@ fn handle_callback(mut stream: TcpStream, state: &str, issuer: &str, name: &str)
         Err(_) => ("Login failed", format!("Logging in to {name} failed. Go back to the terminal for details.")),
     };
     let page = format!(
-        "<!doctype html><meta charset=utf-8><title>timesheet · {title}</title>\
+        "<!doctype html><meta charset=utf-8><title>Lazy · {title}</title>\
          <body style=\"font:16px system-ui;margin:4em auto;max-width:32em;text-align:center\">\
-         <h2>◷ timesheet</h2><p>{msg}</p></body>"
+         <h2>◷ Lazy</h2><p>{msg}</p></body>"
     );
     let _ = write!(
         stream,

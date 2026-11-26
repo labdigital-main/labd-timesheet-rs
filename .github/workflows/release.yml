@@ -206,19 +206,19 @@ jobs:
           pattern: "*-apple-darwin"
           path: archives
           merge-multiple: true
-      - name: Build the .pkg (universal Timesheet.app + the timesheet command)
+      - name: Build the .pkg (universal Lazy.app + the timesheet command)
         run: |
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             mkdir -p "bin/$t"
             tar -xzf "archives/timesheet-v$VERSION-$t.tar.gz" -C "bin/$t" --strip-components 1
           done
           packaging/macos/build-pkg.sh "$VERSION" dist bin/aarch64-apple-darwin/timesheet bin/x86_64-apple-darwin/timesheet
-          cd dist && shasum -a 256 "Timesheet-$VERSION.pkg" > "Timesheet-$VERSION.pkg.sha256"
+          cd dist && shasum -a 256 "Lazy-$VERSION.pkg" > "Lazy-$VERSION.pkg.sha256"
       - name: Check it installs
         run: |
-          sudo installer -pkg "dist/Timesheet-$VERSION.pkg" -target /
+          sudo installer -pkg "dist/Lazy-$VERSION.pkg" -target /
           /usr/local/bin/timesheet --version | grep -q "$VERSION"
-          codesign --verify --strict /Applications/Timesheet.app
+          codesign --verify --strict /Applications/Lazy.app
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-pkg
