@@ -4,8 +4,10 @@
 //! with named placeholders (`t!("toast.logged", what = …)`). A missing
 //! translation falls back to English.
 //!
-//! The language is kept per thread (the UI's), so tests, which each run on
-//! their own thread, stay English unless they choose otherwise.
+//! The language is set for the whole program (background threads, such as the
+//! setup check or the Simplicate worker, write messages in it too), with a
+//! per-thread override: a thread that set it uses its own. Tests each run on
+//! their own thread, so they stay English unless they choose otherwise.
 //!
 //! Default: the system's language (LANGUAGE, LC_ALL, LC_MESSAGES, LANG, else
 //! the OS's preferred languages), the first one supported, else English. A
@@ -84,17 +86,29 @@ impl Lang {
 }
 
 thread_local! {
-    static CURRENT: Cell<Lang> = const { Cell::new(Lang::En) };
+    /// set on the threads that chose a language (the UI's, a test's)
+    static CURRENT: Cell<Option<Lang>> = const { Cell::new(None) };
 }
 
-/// The language text is shown in (on this thread).
+/// The program's language: what threads without their own choice use.
+static PROGRAM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The language text is shown in: this thread's, else the program's.
 pub fn current() -> Lang {
-    CURRENT.with(Cell::get)
+    CURRENT.with(Cell::get).unwrap_or_else(|| {
+        // tests run in parallel: their helper threads stay English rather than
+        // pick up another test's language
+        if cfg!(test) {
+            return Lang::En;
+        }
+        Lang::ALL.into_iter().find(|l| *l as u8 == PROGRAM.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(Lang::En)
+    })
 }
 
-/// Show text in `lang` (on this thread).
+/// Show text in `lang`: on this thread, and on threads without their own choice.
 pub fn set(lang: Lang) {
-    CURRENT.with(|c| c.set(lang));
+    CURRENT.with(|c| c.set(Some(lang)));
+    PROGRAM.store(lang as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The text for `id` in the current language (English if it has none; the id if
@@ -232,6 +246,17 @@ mod tests {
         // nothing in the environment (Finder): the OS's list, first supported
         assert_eq!(system_from(&env(&[]), &|| vec!["ja-JP".into(), "de-CH".into(), "nl-NL".into()]), Lang::De);
         assert_eq!(system_from(&env(&[]), &|| vec![]), Lang::En);
+    }
+
+    #[test]
+    fn other_threads_follow_the_program_language() {
+        // (in tests, threads without their own choice stay English: see `current`)
+        set(Lang::De);
+        assert_eq!(current(), Lang::De);
+        assert_eq!(PROGRAM.load(std::sync::atomic::Ordering::Relaxed), Lang::De as u8);
+        let other = std::thread::spawn(current).join().unwrap();
+        assert_eq!(other, Lang::En);
+        set(Lang::En);
     }
 
     #[test]
