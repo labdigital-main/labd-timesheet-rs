@@ -363,47 +363,54 @@ impl Shell {
     }
 }
 
-/// The language menu: "Language [flag] [menu]", each language in its own name,
-/// "System (…)" first. Built left to right, so the order of Tab and of screen
-/// readers is the reading order. `f3`: mention the F3 shortcut (where it works).
-/// True when the choice changed.
+/// The language menu: one dropdown and nothing else. Closed, it shows the chosen
+/// language (flag and its own name); open, each language is a row with its flag
+/// and name, the chosen one highlighted. "System (…)" first. `f3`: mention the F3
+/// shortcut (where it works). True when the choice changed.
 fn language_menu(ui: &mut egui::Ui, choice: &mut crate::i18n::Choice, f3: bool) -> bool {
     let before = *choice;
-    let shown = *choice;
-    ui.horizontal(|ui| {
-        let label = ui.label(t!("lang.title"));
-        choice_flag(ui, shown);
-        let menu = egui::ComboBox::from_id_salt("language")
-            .selected_text(crate::app::language_label(shown))
-            .width(190.0)
-            .show_ui(ui, |ui| {
-                for c in crate::app::language_options() {
-                    ui.horizontal(|ui| {
-                        choice_flag(ui, c);
-                        ui.selectable_value(choice, c, crate::app::language_label(c));
-                    });
-                }
-            })
-            .response
-            .labelled_by(label.id);
-        if f3 {
-            menu.on_hover_text("F3");
-        }
-    });
+    let name = t!("lang.title");
+    let menu = egui::ComboBox::from_id_salt("language")
+        .selected_text(flagged_text(crate::app::language_label(before)))
+        .width(LANGUAGE_MENU_WIDTH)
+        .show_ui(ui, |ui| {
+            for c in crate::app::language_options() {
+                let row = ui.selectable_value(choice, c, flagged_text(crate::app::language_label(c)));
+                flag_at(ui, flag_rect(&row, ui.spacing().button_padding.x), c.lang());
+            }
+        });
+    // the flag inside the closed dropdown
+    flag_at(ui, flag_rect(&menu.response, ui.spacing().button_padding.x), before.lang());
+    // the visible label is gone; screen readers still hear what this is
+    let menu = menu.response.on_hover_text(if f3 { "F3".to_string() } else { name.clone() });
+    menu.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &name));
     *choice != before
+}
+
+const LANGUAGE_MENU_WIDTH: f32 = 190.0;
+const FLAG_SIZE: egui::Vec2 = egui::vec2(21.0, 14.0);
+
+/// Text with room reserved before it, where a flag is painted over it.
+fn flagged_text(text: String) -> egui::WidgetText {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&text, FLAG_SIZE.x + 8.0, egui::TextFormat::default());
+    job.into()
+}
+
+/// Where the flag goes: the left end of a widget, centred vertically.
+fn flag_rect(r: &egui::Response, pad: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(r.rect.left() + pad, r.rect.center().y - FLAG_SIZE.y / 2.0),
+        FLAG_SIZE,
+    )
 }
 
 /// [`language_menu`] at the right end of the current row: pushed right with
 /// space, so it's still built after what's left of it (reading order). On its
 /// own line when the row has no room.
 fn language_menu_at_right(ui: &mut egui::Ui, choice: &mut crate::i18n::Choice, f3: bool) -> bool {
-    // its width: the label, the flag (21), the menu (190), the gaps between them
-    let label = egui::WidgetText::from(t!("lang.title"))
-        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
-        .size()
-        .x;
     let gap = ui.spacing().item_spacing.x;
-    let width = label + 21.0 + 190.0 + 2.0 * gap;
+    let width = LANGUAGE_MENU_WIDTH;
     // what's left of this row (in a wrapping row, `available_width` is the whole row),
     // less the gap egui puts before the menu
     let room = ui.max_rect().right() - ui.cursor().left() - width - gap;
@@ -608,8 +615,13 @@ fn brand_visuals(v: &mut egui::Visuals, dark: bool) {
 /// A small flag for a language (drawn: egui's fonts have no flag emoji). Decorative:
 /// the language's name next to it is what screen readers read.
 fn flag(ui: &mut egui::Ui, lang: crate::i18n::Lang) {
+    let (rect, _) = ui.allocate_exact_size(FLAG_SIZE, egui::Sense::hover());
+    flag_at(ui, rect, lang);
+}
+
+/// [`flag`], painted into a given rectangle (over a widget's text, say).
+fn flag_at(ui: &egui::Ui, rect: egui::Rect, lang: crate::i18n::Lang) {
     use crate::i18n::Lang;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(21.0, 14.0), egui::Sense::hover());
     let p = ui.painter_at(rect);
     let rgb = |c: u32| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
     let bands = |colors: &[(u32, f32)], vertical: bool| {
@@ -1487,7 +1499,7 @@ mod tests {
     use crate::cache::Cache;
     use crate::config::Config;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::kittest::Queryable;
 
     fn harness() -> Harness<'static, Gui> {
         let mut b = FakeBackend::demo();
@@ -1697,18 +1709,10 @@ mod tests {
         crate::i18n::set(crate::i18n::Lang::En);
     }
 
-    /// The language label, then the menu, left to right on one row, inside the window.
+    /// The menu: one dropdown named "Language" (for screen readers), inside the window.
     fn language_menu_reads_in_order<S>(h: &Harness<'static, S>, width: f32) -> egui::Rect {
-        // the menu is named by the "Language" label next to it
-        let title = t!("lang.title");
-        let node = h.get_by_label(&title);
-        let menu = node.rect();
-        let b = node.accesskit_node().labelled_by().next().expect("labelled by the label").bounding_box().expect("label on screen");
-        let label = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
-        assert!(label.right() < menu.left(), "label left of the menu: {label:?} {menu:?}");
-        assert!(menu.left() - label.right() >= 21.0, "room for the flag (21 px) between them: {label:?} {menu:?}");
-        assert!(label.center().y > menu.top() && label.center().y < menu.bottom(), "on one row");
-        assert!(menu.right() <= width + 0.5, "inside the window: {label:?} {menu:?} at {width}");
+        let menu = h.get_by_label(&t!("lang.title")).rect();
+        assert!(menu.right() <= width + 0.5, "inside the window: {menu:?} at {width}");
         menu
     }
 
