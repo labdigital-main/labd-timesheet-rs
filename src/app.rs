@@ -263,7 +263,7 @@ pub enum Mode {
     /// `flag`: whether underbooked days are flagged (the popup's checkbox)
     WorkWeek { input: LineInput, error: Option<String>, from: NaiveDate, flag: bool },
     /// F7: the time a working day starts
-    DayStart { input: LineInput, error: Option<String> },
+    DayStart { input: LineInput, error: Option<String>, show: bool },
 }
 
 /// How a day stands against its target.
@@ -384,6 +384,8 @@ pub struct App {
     pub work_weeks: BTreeMap<NaiveDate, WorkWeek>,
     /// whether days under their target are flagged: orange today, red when past (F4)
     pub flag_underbooked: bool,
+    /// a column with the start time of each entry in the day list
+    pub show_start_times: bool,
     /// the time a working day starts (F4): entries are booked from there, one after the other
     pub day_start: NaiveTime,
     /// where the entries just posted on a day end, until the day's hours are read again
@@ -456,6 +458,7 @@ impl App {
             language: crate::i18n::Choice::System,
             work_weeks: BTreeMap::new(),
             flag_underbooked,
+            show_start_times: false,
             day_start: crate::settings::default_day_start(),
             recent_end: HashMap::new(),
             dismissed: BTreeSet::new(),
@@ -484,6 +487,7 @@ impl App {
     pub fn use_settings(&mut self, s: crate::settings::Settings) {
         self.work_weeks = s.work_weeks;
         self.day_start = s.day_start;
+        self.show_start_times = s.show_start_times;
         // a dismissal older than the flag window can't matter any more
         let oldest = self.today - Duration::days(FLAG_DAYS_BACK);
         self.dismissed = s.dismissed.into_iter().filter(|d| *d >= oldest).collect();
@@ -642,19 +646,24 @@ impl App {
         if self.draft.is_none() && matches!(self.mode, Mode::Normal) {
             let mut input = LineInput::default();
             input.set(&crate::settings::format_time(self.day_start));
-            self.mode = Mode::DayStart { input, error: None };
+            self.mode = Mode::DayStart { input, error: None, show: self.show_start_times };
         }
     }
 
     /// The day start asked for: keep it, or say what's wrong. It applies to entries booked
     /// from now on; the ones already booked stay where they are.
     pub fn confirm_day_start(&mut self, text: &str) {
-        let Mode::DayStart { error, .. } = &mut self.mode else { return };
+        let Mode::DayStart { error, show, .. } = &mut self.mode else { return };
+        let show = *show;
         match crate::settings::parse_day_start(text) {
             Ok(time) => {
                 self.mode = Mode::Normal;
                 self.day_start = time;
-                if let Err(e) = self.save_setting(|s| s.day_start = time) {
+                self.show_start_times = show;
+                if let Err(e) = self.save_setting(|s| {
+                    s.day_start = time;
+                    s.show_start_times = show;
+                }) {
                     self.toast(Level::Error, t!("toast.settings_not_saved", error = e));
                     return;
                 }
@@ -1820,8 +1829,10 @@ impl App {
                 }
                 return;
             }
-            Mode::DayStart { input, .. } => {
+            Mode::DayStart { input, show, .. } => {
                 match key.code {
+                    // the checkbox
+                    KeyCode::Tab | KeyCode::BackTab => *show = !*show,
                     KeyCode::Enter => {
                         let text = input.text();
                         self.confirm_day_start(&text);
@@ -2325,6 +2336,17 @@ mod tests {
         h.typ("25");
         h.key(KeyCode::Enter);
         assert!(matches!(&h.app.mode, Mode::DayStart { error: Some(_), .. }));
+        // the start times column is a checkbox in the same popup, off until it's ticked
+        assert!(!h.app.show_start_times);
+        assert!(matches!(&h.app.mode, Mode::DayStart { show: false, .. }));
+        h.key(KeyCode::Tab);
+        assert!(matches!(&h.app.mode, Mode::DayStart { show: true, .. }));
+        ctrl(&mut h, 'u');
+        h.typ("9:15");
+        h.key(KeyCode::Enter);
+        assert!(h.app.show_start_times);
+        h.key(KeyCode::F(7));
+        assert!(matches!(&h.app.mode, Mode::DayStart { show: true, .. }), "the popup shows the setting as it is");
         assert_eq!(h.app.day_start, NaiveTime::from_hms_opt(9, 15, 0).unwrap());
     }
 

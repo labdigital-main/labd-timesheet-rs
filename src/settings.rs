@@ -26,6 +26,9 @@ pub struct Settings {
     /// the time a working day starts: entries are booked from there, one after the other
     #[serde(default = "default_day_start")]
     pub day_start: NaiveTime,
+    /// whether the day list has a column with the time each entry starts
+    #[serde(default)]
+    pub show_start_times: bool,
     /// past days that may stay underbooked without being flagged
     #[serde(default)]
     pub dismissed: BTreeSet<NaiveDate>,
@@ -38,7 +41,7 @@ pub fn default_day_start() -> NaiveTime {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { language: Choice::default(), work_weeks: BTreeMap::new(), day_start: default_day_start(), dismissed: BTreeSet::new() }
+        Settings { language: Choice::default(), work_weeks: BTreeMap::new(), day_start: default_day_start(), show_start_times: false, dismissed: BTreeSet::new() }
     }
 }
 

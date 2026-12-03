@@ -1107,12 +1107,16 @@ impl Gui {
         egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
             // the header row on a band of its own, in the semibold face (egui's "strong" is only a
             // colour, which the body text can't be told apart from); the entries striped below it
-            let grid = egui::Grid::new("entries").num_columns(5).spacing([16.0, 6.0]).with_row_color(|row, style| match row {
+            let show_start = self.app.show_start_times;
+            let grid = egui::Grid::new("entries").num_columns(if show_start { 6 } else { 5 }).spacing([16.0, 6.0]).with_row_color(|row, style| match row {
                 0 => Some(style.visuals.widgets.inactive.weak_bg_fill),
                 r if r % 2 == 0 => Some(style.visuals.faint_bg_color),
                 _ => None,
             });
             grid.show(ui, |ui| {
+                if show_start {
+                    ui.label(semibold(&t!("gui.col_start"), 14.0));
+                }
                 for col in [t!("gui.col_hours"), t!("gui.col_tag"), t!("gui.col_what"), t!("gui.col_note")] {
                     ui.label(semibold(&col, 14.0));
                 }
@@ -1122,6 +1126,9 @@ impl Gui {
                     let selected = self.app.selected == Some(i);
                     let (tag, note) = h.tag_and_summary().unwrap_or_default();
                     let what_short = format!("{} {} {}", fmt_hm(h.hours), if tag.is_empty() { h.project_name().to_string() } else { tag.clone() }, note);
+                    if show_start {
+                        ui.label(h.start().map(|s| s.format("%H:%M").to_string()).unwrap_or_default());
+                    }
                     let hours = ui.add(egui::Button::selectable(selected, fmt_hm(h.hours)));
                     let hours = hours.on_hover_text(t!("gui.select_entry", entry = what_short));
                     if hours.clicked() {
@@ -1536,7 +1543,8 @@ impl Gui {
                     self.work_week_text = None;
                 }
             }
-            Mode::DayStart { error, .. } => {
+            Mode::DayStart { error, show, .. } => {
+                let mut show = show;
                 let mut go = false;
                 let mut cancel = false;
                 let current = match &self.app.mode {
@@ -1552,6 +1560,7 @@ impl Gui {
                         resp.request_focus();
                     }
                     ui.label(RichText::new(t!("daystart.hint")).weak());
+                    ui.checkbox(&mut show, t!("daystart.show"));
                     if let Some(e) = &error {
                         ui.colored_label(tone(ui, Tone::Err), t!("gui.error", message = e));
                     }
@@ -1562,10 +1571,11 @@ impl Gui {
                     });
                 });
                 let text = self.day_start_text.clone().unwrap_or_default();
-                if let Mode::DayStart { input, .. } = &mut self.app.mode
-                    && input.text() != text
-                {
-                    input.set(&text);
+                if let Mode::DayStart { input, show: on, .. } = &mut self.app.mode {
+                    *on = show;
+                    if input.text() != text {
+                        input.set(&text);
+                    }
                 }
                 if go {
                     self.app.confirm_day_start(&text);
@@ -2052,6 +2062,25 @@ mod tests {
         h.get_by_label("Cancel").click();
         settle(&mut h);
         assert!(matches!(h.state().app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn start_times_are_a_column_when_the_checkbox_is_ticked() {
+        let mut h = harness();
+        assert!(!h.state().app.show_start_times);
+        assert!(h.query_by_label("Start").is_none(), "no column by default");
+        h.get_by_label("Day start…").click();
+        settle(&mut h);
+        h.get_by_label("Show start times in the day list").click();
+        settle(&mut h);
+        h.get_by_label("Save").click();
+        settle(&mut h);
+        assert!(h.state().app.show_start_times);
+        let header = h.get_by_label("Start").rect();
+        let hours = h.get_by_label("Hours").rect();
+        assert!(header.right() <= hours.left(), "the column comes first: {header:?} {hours:?}");
+        // the demo's entry of today was booked without a time
+        assert!(h.query_by_label("00:00").is_some());
     }
 
     #[test]
