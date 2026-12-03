@@ -7,7 +7,7 @@
 //! elsewhere), nothing is told by colour alone, and the window follows the
 //! system's light or dark mode.
 
-use crate::app::{App, Balance, DAY_TARGET, Level, Mode};
+use crate::app::{App, Balance, DAY_TARGET, Level, Mode, ProjectRow};
 use crate::hours::fmt_hm;
 use crate::review::Status;
 use crate::runtime::Runtime;
@@ -413,6 +413,57 @@ fn language_menu_at_right(ui: &mut egui::Ui, choice: &mut crate::i18n::Choice, f
         ui.end_row();
     }
     language_menu(ui, choice, f3)
+}
+
+/// Text in the semibold face (egui's "strong" is only a colour, which can't be told from the body text).
+fn semibold(text: &str, size: f32) -> RichText {
+    // the heading style is the semibold face once the app's fonts are in
+    RichText::new(text).text_style(egui::TextStyle::Heading).size(size)
+}
+
+/// A panel's card: a rounded band with a hairline edge, to set one project off from the next.
+fn card(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::same(10))
+}
+
+/// One project in the side panel: name, hours against the plan, the verdict, a bar. `grouped`:
+/// under a heading that already says it isn't planned, so the card needn't.
+fn project_card(ui: &mut egui::Ui, r: &ProjectRow, grouped: bool) {
+    card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(semibold(&r.name, 15.0));
+        let (status, t) = match (r.balance(), r.planned) {
+            (Balance::NotPlanned, _) if grouped => (String::new(), None),
+            (Balance::NotPlanned, _) => (t!("panel.not_planned"), None),
+            (Balance::OnPlan, _) => (t!("panel.on_plan"), Some(Tone::Ok)),
+            (Balance::Under, Some(p)) => (t!("gui.under_by", hours = fmt_hm(p - r.booked)), Some(Tone::Warn)),
+            (Balance::Over, Some(p)) => (t!("gui.over_by", hours = fmt_hm(r.booked - p)), Some(Tone::Err)),
+            _ => (String::new(), None),
+        };
+        let numbers = match r.planned {
+            Some(p) => t!("gui.of_planned", booked = fmt_hm(r.booked), planned = fmt_hm(p)),
+            None => t!("gui.booked_only", booked = fmt_hm(r.booked)),
+        };
+        ui.horizontal(|ui| {
+            ui.label(numbers);
+            // the verdict at the right, in its colour
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match t {
+                Some(t) => ui.label(RichText::new(status).color(tone(ui, t)).strong()),
+                None => ui.label(RichText::new(status).weak()),
+            });
+        });
+        if let Some(p) = r.planned.filter(|p| *p > 0.0) {
+            let mut bar = egui::ProgressBar::new((r.booked / p).min(1.0) as f32).desired_height(6.0);
+            if let Some(t) = t {
+                bar = bar.fill(tone(ui, t));
+            }
+            ui.add(bar);
+        }
+    });
 }
 
 /// The login page's address, to open again or copy (the browser may not have opened).
@@ -916,11 +967,17 @@ impl Gui {
         }
         let mut clicked = None;
         egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-            egui::Grid::new("entries").num_columns(5).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
-                ui.strong(t!("gui.col_hours"));
-                ui.strong(t!("gui.col_tag"));
-                ui.strong(t!("gui.col_what"));
-                ui.strong(t!("gui.col_note"));
+            // the header row on a band of its own, in the semibold face (egui's "strong" is only a
+            // colour, which the body text can't be told apart from); the entries striped below it
+            let grid = egui::Grid::new("entries").num_columns(5).spacing([16.0, 6.0]).with_row_color(|row, style| match row {
+                0 => Some(style.visuals.widgets.inactive.weak_bg_fill),
+                r if r % 2 == 0 => Some(style.visuals.faint_bg_color),
+                _ => None,
+            });
+            grid.show(ui, |ui| {
+                for col in [t!("gui.col_hours"), t!("gui.col_tag"), t!("gui.col_what"), t!("gui.col_note")] {
+                    ui.label(semibold(&col, 14.0));
+                }
                 ui.label("");
                 ui.end_row();
                 for (i, h) in entries.iter().enumerate() {
@@ -1119,50 +1176,65 @@ impl Gui {
         let b = self.app.week_breakdown();
         ui.add_space(4.0);
         ui.heading(t!("gui.panel_title", week = self.app.date.iso_week().week()));
-        ui.label(RichText::new(t!("gui.panel_sub")).weak());
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(2.0);
+        // the week's total first, on a band of its own: this is the answer, the rest is the detail
+        let target = DAY_TARGET * 5.0;
+        let band = ui.visuals().widgets.inactive.weak_bg_fill;
+        egui::Frame::new().fill(band).corner_radius(6).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let booked = semibold(&t!("gui.total_booked", booked = fmt_hm(b.booked), target = fmt_hm(target)), 16.0);
+            ui.label(booked);
+            if target > 0.0 {
+                ui.add(egui::ProgressBar::new((b.booked / target).min(1.0) as f32).desired_height(6.0));
+            }
+            for (label, h) in &b.leave {
+                ui.label(RichText::new(format!("{label}: {}", fmt_hm(*h))).color(tone(ui, Tone::Leave)));
+            }
+            let planned = match (b.planned, b.planning_failed) {
+                (Some(p), _) => t!("gui.total_planned", hours = fmt_hm(p)),
+                (None, true) => t!("gui.total_planned", hours = t!("panel.unavailable")),
+                (None, false) => t!("gui.total_planned", hours = "…"),
+            };
+            ui.label(RichText::new(planned).weak());
+        });
         ui.add_space(6.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
             if b.rows.is_empty() {
                 ui.label(RichText::new(t!("gui.nothing_booked")).weak());
             }
-            for r in &b.rows {
-                ui.label(RichText::new(&r.name).strong());
-                let (status, t) = match (r.balance(), r.planned) {
-                    (Balance::NotPlanned, _) => (t!("panel.not_planned"), None),
-                    (Balance::OnPlan, _) => (t!("panel.on_plan"), Some(Tone::Ok)),
-                    (Balance::Under, Some(p)) => (t!("gui.under_by", hours = fmt_hm(p - r.booked)), Some(Tone::Warn)),
-                    (Balance::Over, Some(p)) => (t!("gui.over_by", hours = fmt_hm(r.booked - p)), Some(Tone::Err)),
-                    _ => (String::new(), None),
-                };
-                let numbers = match r.planned {
-                    Some(p) => t!("gui.of_planned", booked = fmt_hm(r.booked), planned = fmt_hm(p)),
-                    None => t!("gui.booked_only", booked = fmt_hm(r.booked)),
-                };
-                ui.horizontal(|ui| {
-                    ui.label(numbers);
-                    match t {
-                        Some(t) => ui.colored_label(tone(ui, t), status),
-                        None => ui.label(RichText::new(status).weak()),
+            // planned work and the rest apart (with no planning to compare to, one list)
+            if b.planned.is_some() {
+                let (planned, other): (Vec<&ProjectRow>, Vec<&ProjectRow>) = b.rows.iter().partition(|r| r.planned.is_some());
+                for (title, rows, plan) in [(t!("gui.group_planned"), planned, true), (t!("gui.group_unplanned"), other, false)] {
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let booked: f64 = rows.iter().map(|r| r.booked).sum();
+                    let numbers = if plan {
+                        t!("gui.of_planned", booked = fmt_hm(booked), planned = fmt_hm(rows.iter().filter_map(|r| r.planned).sum()))
+                    } else {
+                        t!("gui.booked_only", booked = fmt_hm(booked))
                     };
-                });
-                if let Some(p) = r.planned.filter(|p| *p > 0.0) {
-                    ui.add(egui::ProgressBar::new((r.booked / p).min(1.0) as f32).desired_height(5.0));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(semibold(&title, 17.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(numbers).weak()));
+                    });
+                    ui.add_space(2.0);
+                    for r in rows {
+                        project_card(ui, r, true);
+                        ui.add_space(4.0);
+                    }
                 }
-                ui.add_space(6.0);
+            } else {
+                for r in &b.rows {
+                    project_card(ui, r, false);
+                    ui.add_space(4.0);
+                }
             }
         });
-        ui.separator();
-        for (label, h) in &b.leave {
-            ui.colored_label(tone(ui, Tone::Leave), format!("{label}: {}", fmt_hm(*h)));
-        }
-        let target = DAY_TARGET * 5.0;
-        ui.label(RichText::new(t!("gui.total_booked", booked = fmt_hm(b.booked), target = fmt_hm(target))).strong());
-        let planned = match (b.planned, b.planning_failed) {
-            (Some(p), _) => t!("gui.total_planned", hours = fmt_hm(p)),
-            (None, true) => t!("gui.total_planned", hours = t!("panel.unavailable")),
-            (None, false) => t!("gui.total_planned", hours = "…"),
-        };
-        ui.label(planned);
     }
 
     // ------------------------------------------------------------ dialogs
