@@ -1,5 +1,14 @@
 # timesheet
 
+## 1.1.2
+
+### Patch Changes
+
+- 9bd67b1: - **Calendar review:** a meeting only counts as already booked while Simplicate has an entry for it that day (a note with the meeting's subject). The local memory alone no longer hides a meeting whose booking was never made or has been removed since.
+- a62444d: - **Week arrows:** `‹ ›` before the week number move a week back or on, to the same weekday (like Shift+Page Up/Down). They stop at today and at the oldest day the app shows, and have the accessible names "Previous week" and "Next week".
+- 73c6d74: - **Entries table:** the header row is in the semibold face on a band of its own (egui's "strong" style was only a colour, so it looked like the body text); the entries are striped below it.
+  - **Week panel:** the week total comes first, on a band with a bar. Projects are cards with a bar coloured by how they stand against the plan, grouped under **Planned** and **Not planned** headings with a subtotal. The heading no longer says "by project" and the "Booked against planned" line is gone.
+
 ## 1.1.1
 
 ### Patch Changes
