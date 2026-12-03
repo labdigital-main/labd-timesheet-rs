@@ -807,7 +807,7 @@ impl App {
                 self.services.insert(project_id, services);
                 self.advance();
             }
-            Event::Posted { replaced } => {
+            Event::Posted { replaced, moved, move_errors } => {
                 self.inflight.remove("post");
                 self.busy = None;
                 if let Some(d) = self.draft.take() {
@@ -818,7 +818,13 @@ impl App {
                         tag = d.ticket.as_deref().unwrap_or(&d.tag),
                         service = d.service.as_ref().map(|s| s.name.as_str()).unwrap_or("")
                     );
-                    let note = self.saved_note.take().map(|n| format!(" · {n}")).unwrap_or_default();
+                    let mut note = self.saved_note.take().map(|n| format!(" · {n}")).unwrap_or_default();
+                    if moved > 0 {
+                        note += &format!(" · {}", t!("toast.moved_later", count = moved));
+                    }
+                    for e in &move_errors {
+                        self.add_note(t!("note.move_failed", error = e));
+                    }
                     match (replaced, self.dry_run) {
                         (Some(Err(e)), false) => self.toast(Level::Error, t!("toast.logged_old_kept", what = what, error = e)),
                         (Some(Err(e)), true) => self.toast(Level::Error, t!("toast.dry_logged_old_kept", what = what, error = e)),
@@ -1412,17 +1418,90 @@ impl App {
                 return;
             }
             self.busy = Some(t!("busy.logging", hours = fmt_hm(d.hours), tag = d.ticket.as_deref().unwrap_or(&d.tag)));
-            // the next entry on this day starts where this one ends, even before the day is read again
-            self.recent_end.insert(d.date, start.time() + Duration::minutes((d.hours * 60.0).round() as i64));
-            self.send(Job::Post { body, replace: d.replace.clone() });
+            // an entry that was made longer pushes the later ones on
+            let pushed = self.moves_after(d.date, start, d.hours, d.replace.as_deref()).unwrap_or_default();
+            // the next entry on this day starts where the last one ends, even before the day is read again
+            let minutes = |h: f64| Duration::minutes((h * 60.0).round() as i64);
+            let last_end = pushed.iter().map(|(h, to)| *to + minutes(h.hours)).fold(start + minutes(d.hours), |a, b| a.max(b));
+            self.recent_end.insert(d.date, if last_end.date() > d.date { NaiveTime::from_hms_opt(23, 59, 59).unwrap_or_default() } else { last_end.time() });
+            let moves = pushed
+                .into_iter()
+                .map(|(h, to)| {
+                    let hours = hours_payload(
+                        &emp.id,
+                        h.project.as_ref().map(|p| p.id.as_str()).unwrap_or_default(),
+                        h.projectservice.as_ref().map(|s| s.id.as_str()).unwrap_or_default(),
+                        h.hourtype.as_ref().map(|t| t.id.as_str()).unwrap_or_default(),
+                        &h.note,
+                        to,
+                        h.hours,
+                    );
+                    (hours, h.id)
+                })
+                .collect();
+            self.send(Job::Post { body, replace: d.replace.clone(), moves });
             return;
         }
     }
 
-    /// When an entry of `hours` on `date` starts: where the day's last entry ends, or the time
-    /// a day starts if that is later. An entry being replaced doesn't count. It always fits in
-    /// the day: a day that is full is booked from midnight back.
+    /// When an entry of `hours` on `date` starts. An entry being replaced keeps its own start
+    /// when it was booked with one, nothing earlier runs into it and the later entries can
+    /// follow ([`Self::moves_after`]); otherwise [`Self::next_free_start`].
     pub fn next_start(&self, date: NaiveDate, hours: f64, replacing: Option<&str>) -> NaiveDateTime {
+        let kept = replacing
+            .and_then(|id| self.day_entries_on(date).into_iter().find(|h| h.id == id))
+            .and_then(|h| h.start())
+            // only a start that was set (an entry booked without a time sits at midnight)
+            .filter(|s| s.time() != NaiveTime::MIN)
+            .filter(|_| !self.recent_end.contains_key(&date))
+            .filter(|s| {
+                self.day_entries_on(date)
+                    .into_iter()
+                    .filter(|h| !h.is_leave() && Some(h.id.as_str()) != replacing)
+                    .filter(|h| h.start().is_some_and(|hs| hs < *s))
+                    .all(|h| h.end().is_none_or(|he| he <= *s))
+            })
+            .filter(|s| self.moves_after(date, *s, hours, replacing).is_some());
+        kept.unwrap_or_else(|| self.next_free_start(date, hours, replacing))
+    }
+
+    /// The entries that have to move later so that an entry of `hours` from `start` runs into
+    /// none of them, each with its new start; they keep their order and their length. `None`
+    /// when that can't be done: one that can't be moved (locked) would be run into, or a
+    /// moved entry would end after midnight.
+    pub fn moves_after(&self, date: NaiveDate, start: NaiveDateTime, hours: f64, replacing: Option<&str>) -> Option<Vec<(Hour, NaiveDateTime)>> {
+        let minutes = |h: f64| Duration::minutes((h * 60.0).round() as i64);
+        let midnight = (date + Duration::days(1)).and_time(NaiveTime::MIN);
+        let mut later: Vec<(&Hour, NaiveDateTime)> = self
+            .day_entries_on(date)
+            .into_iter()
+            .filter(|h| !h.is_leave() && Some(h.id.as_str()) != replacing)
+            .filter_map(|h| h.start().filter(|s| *s >= start && s.time() != NaiveTime::MIN).map(|s| (h, s)))
+            .collect();
+        later.sort_by_key(|(_, s)| *s);
+        let mut cursor = start + minutes(hours);
+        let mut moves = Vec::new();
+        for (h, s) in later {
+            if s >= cursor {
+                cursor = cursor.max(s + minutes(h.hours));
+            } else if !h.editable() {
+                return None;
+            } else {
+                let moved = cursor + minutes(h.hours);
+                if moved > midnight {
+                    return None;
+                }
+                moves.push((h.clone(), cursor));
+                cursor = moved;
+            }
+        }
+        (cursor <= midnight).then_some(moves)
+    }
+
+    /// Where the day's last entry ends, or the time a day starts if that is later. An entry
+    /// being replaced doesn't count. It always fits in the day: a day that is full is booked
+    /// from midnight back.
+    fn next_free_start(&self, date: NaiveDate, hours: f64, replacing: Option<&str>) -> NaiveDateTime {
         let mut start = self.day_start;
         for h in self.day_entries_on(date).into_iter().filter(|h| !h.is_leave() && Some(h.id.as_str()) != replacing) {
             if let Some(end) = h.end() {
@@ -2241,6 +2320,50 @@ mod tests {
     }
 
     #[test]
+    fn an_edited_entry_keeps_its_start_and_the_ones_it_runs_into_move_on() {
+        let mut h = Harness::new();
+        let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let at = |t: &str| d.and_hms_opt(t[..2].parse().unwrap(), t[3..5].parse().unwrap(), 0).unwrap();
+        let entry = |id: &str, from: &str, to: &str, hours: f64| Hour {
+            id: id.into(),
+            hours,
+            start_date: format!("{d} {from}:00"),
+            end_date: format!("{d} {to}:00"),
+            project: Some(Named { id: "p".into(), name: "P".into() }),
+            ..Default::default()
+        };
+        week_with(&mut h, &[]);
+        let monday = monday_of(d);
+        h.app.weeks.insert(
+            monday,
+            vec![entry("a", "08:30", "09:30", 1.0), entry("b", "09:30", "10:30", 1.0), entry("c", "10:30", "11:30", 1.0), entry("e", "13:00", "14:00", 1.0)],
+        );
+        // a becomes 2 hours: it stays at 8:30, b and c follow, the one after a gap stays
+        assert_eq!(h.app.next_start(d, 2.0, Some("a")), at("08:30"));
+        let moves: Vec<_> = h.app.moves_after(d, at("08:30"), 2.0, Some("a")).unwrap().into_iter().map(|(h, to)| (h.id, to)).collect();
+        assert_eq!(moves, vec![("b".to_string(), at("10:30")), ("c".to_string(), at("11:30"))]);
+        // a shorter entry moves nothing
+        assert!(h.app.moves_after(d, at("08:30"), 0.5, Some("a")).unwrap().is_empty());
+        // the middle one grows: only what follows it moves
+        assert_eq!(h.app.next_start(d, 2.0, Some("b")), at("09:30"));
+        let moves: Vec<_> = h.app.moves_after(d, at("09:30"), 2.0, Some("b")).unwrap().into_iter().map(|(h, to)| h.id.clone() + &to.format("%H:%M").to_string()).collect();
+        assert_eq!(moves, vec!["c11:30"]);
+        // a locked entry in the way can't be pushed: the edit goes after the day's last entry instead
+        let mut locked = entry("c", "10:30", "11:30", 1.0);
+        locked.locked = Some(true);
+        h.app.weeks.insert(monday, vec![entry("a", "08:30", "09:30", 1.0), entry("b", "09:30", "10:30", 1.0), locked]);
+        assert!(h.app.moves_after(d, at("08:30"), 2.0, Some("a")).is_none());
+        assert_eq!(h.app.next_start(d, 2.0, Some("a")), at("11:30"));
+        // pushing past midnight isn't possible either
+        let late = entry("z", "22:00", "23:00", 1.0);
+        h.app.weeks.insert(monday, vec![entry("a", "21:30", "22:00", 0.5), late]);
+        assert!(h.app.moves_after(d, at("21:30"), 2.0, Some("a")).is_none());
+        // an entry booked without a time (at midnight) isn't pinned to it: it goes to the day's end
+        h.app.weeks.insert(monday, vec![entry("a", "00:00", "01:00", 1.0), entry("b", "08:30", "09:30", 1.0)]);
+        assert_eq!(h.app.next_start(d, 1.0, Some("a")), at("09:30"));
+    }
+
+    #[test]
     fn f6_walks_through_the_underbooked_days() {
         let mut h = Harness::new();
         let d = |n| NaiveDate::from_ymd_opt(2026, 11, n).unwrap();
@@ -2637,6 +2760,46 @@ mod tests {
     }
 
     #[test]
+    fn making_an_entry_longer_books_the_ones_it_runs_into_again_later() {
+        let mut h = Harness::new();
+        let day = today().format("%Y-%m-%d").to_string();
+        // today's first two entries back to back from 8:30, as a start-time booking leaves them
+        let mut second = h.backend.hours.iter().find(|x| x.date() == Some(today()) && x.editable()).unwrap().clone();
+        second.id = "hours:second".into();
+        second.note = "[TECH] sync".into();
+        h.backend.hours.push(second);
+        let mut ids = Vec::new();
+        for (i, h_) in h.backend.hours.iter_mut().filter(|x| x.date() == Some(today()) && x.editable()).take(2).enumerate() {
+            let (from, to) = if i == 0 { ("08:30", "10:30") } else { ("10:30", "12:00") };
+            h_.start_date = format!("{day} {from}:00");
+            h_.end_date = format!("{day} {to}:00");
+            ids.push(h_.id.clone());
+        }
+        assert_eq!(ids.len(), 2);
+        h.app.weeks.insert(monday_of(today()), h.backend.hours.clone());
+        h.key(KeyCode::Down);
+        assert_eq!(h.app.selected_entry().unwrap().id, ids[0]);
+        h.app.on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(h.app.input.text(), "rensa 2:00 api work");
+        // 2 hours become 3: the first stays at 8:30 until 11:30, the second follows from 11:30
+        h.key(KeyCode::Home);
+        for _ in 0.."rensa ".len() {
+            h.key(KeyCode::Right);
+        }
+        h.key(KeyCode::Delete);
+        h.key(KeyCode::Delete);
+        h.key(KeyCode::Delete);
+        h.key(KeyCode::Delete);
+        h.typ("3");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted.len(), 2, "the edit and the entry that moved: {:?}", h.backend.posted);
+        assert_eq!(h.backend.posted[0]["start_date"], format!("{day} 08:30:00").as_str());
+        assert_eq!(h.backend.posted[0]["hours"], 3.0);
+        assert_eq!(h.backend.posted[1]["start_date"], format!("{day} 11:30:00").as_str());
+        assert_eq!(h.backend.deleted, ids);
+    }
+
+    #[test]
     fn delete_requires_confirmation_and_skips_leave() {
         let mut h = Harness::new();
         h.key(KeyCode::Down);
@@ -2941,6 +3104,10 @@ mod tests {
         h.key(KeyCode::Enter);
         assert_eq!(h.backend.posted[1]["note"], "[103-123] Weekly team sync");
         assert_eq!(h.backend.posted[1]["hours"], 1.0);
+        // booked one after the other: the second starts where the first (15 minutes) ends
+        let day = h.app.date.format("%Y-%m-%d").to_string();
+        assert_eq!(h.backend.posted[0]["start_date"], format!("{day} 08:30:00").as_str());
+        assert_eq!(h.backend.posted[1]["start_date"], format!("{day} 08:45:00").as_str());
         let Mode::Ask(Ask::Remember { key, tag, recurring, .. }) = h.app.mode.clone() else { panic!("{:?}", h.app.mode) };
         assert_eq!((key.as_str(), tag.as_str(), recurring), ("series:sync", "103-123", true));
         h.key(KeyCode::Char('y'));

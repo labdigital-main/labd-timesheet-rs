@@ -122,6 +122,11 @@ impl Hour {
         NaiveDate::parse_from_str(self.start_date.get(..10)?, "%Y-%m-%d").ok()
     }
 
+    /// When the entry starts (`00:00` for entries booked without a time).
+    pub fn start(&self) -> Option<chrono::NaiveDateTime> {
+        chrono::NaiveDateTime::parse_from_str(self.start_date.get(..19)?, "%Y-%m-%d %H:%M:%S").ok()
+    }
+
     /// When the entry ends (entries booked without a time end early in the morning).
     pub fn end(&self) -> Option<chrono::NaiveDateTime> {
         chrono::NaiveDateTime::parse_from_str(self.end_date.get(..19)?, "%Y-%m-%d %H:%M:%S").ok()

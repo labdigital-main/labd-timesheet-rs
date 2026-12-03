@@ -13,7 +13,7 @@ pub enum Job {
     Week { employee_id: String, monday: NaiveDate },
     Lookup { tag: String, date: NaiveDate },
     Services { project_id: String },
-    Post { body: Value, replace: Option<String> },
+    Post { body: Value, replace: Option<String>, moves: Vec<(Value, String)> },
     Delete { id: String },
     OpenProjects { date: NaiveDate },
     /// what's planned for the user on a day
@@ -65,7 +65,8 @@ pub enum Event {
     Planning { date: NaiveDate, planned: Vec<Planned> },
     PlannedWeek { monday: NaiveDate, planned: Vec<Planned> },
     Noop,
-    Posted { replaced: Option<Result<(), String>> },
+    /// `moved`: how many later entries were booked again at a later time; `move_errors`: those that failed
+    Posted { replaced: Option<Result<(), String>>, moved: usize, move_errors: Vec<String> },
     Deleted { id: String },
     Failed { job: Job, error: String },
 }
@@ -110,10 +111,18 @@ pub fn run(b: &mut dyn Backend, cfg: &Config, job: Job) -> anyhow::Result<Event>
             let services = resolve::services(b, &project_id)?;
             Event::Services { project_id, services }
         }
-        Job::Post { body, replace } => {
+        Job::Post { body, replace, moves } => {
             b.post_hours(&body)?;
             let replaced = replace.map(|id| b.delete_hours(&id).map_err(|e| format!("{e:#}")));
-            Event::Posted { replaced }
+            // the entries that were in the way: each is booked again later, then the old one goes
+            let (mut moved, mut move_errors) = (0, Vec::new());
+            for (body, old) in moves {
+                match b.post_hours(&body).and_then(|_| b.delete_hours(&old)) {
+                    Ok(()) => moved += 1,
+                    Err(e) => move_errors.push(format!("{e:#}")),
+                }
+            }
+            Event::Posted { replaced, moved, move_errors }
         }
         Job::SetConfig(_) => Event::Noop,
         Job::OpenProjects { date } => Event::OpenProjects { projects: resolve::open_projects(b, date)? },
