@@ -262,6 +262,8 @@ pub enum Mode {
     /// `from`: the Monday of the week it starts to apply
     /// `flag`: whether underbooked days are flagged (the popup's checkbox)
     WorkWeek { input: LineInput, error: Option<String>, from: NaiveDate, flag: bool },
+    /// F7: the time a working day starts
+    DayStart { input: LineInput, error: Option<String> },
 }
 
 /// How a day stands against its target.
@@ -596,11 +598,7 @@ impl App {
     pub fn open_work_week(&mut self) {
         if self.draft.is_none() && matches!(self.mode, Mode::Normal) {
             let mut input = LineInput::default();
-            input.set(&format!(
-                "{} @{}",
-                crate::settings::format_work_week(&self.work_week_on(self.today)),
-                crate::settings::format_time(self.day_start)
-            ));
+            input.set(&crate::settings::format_work_week(&self.work_week_on(self.today)));
             self.mode = Mode::WorkWeek { input, error: None, from: monday_of(self.today), flag: self.flag_underbooked };
         }
     }
@@ -610,10 +608,8 @@ impl App {
         let Mode::WorkWeek { error, from, flag, .. } = &mut self.mode else { return };
         let (from, flag) = (*from, *flag);
         match crate::settings::parse_work_week_from(text) {
-            Ok(crate::settings::WorkWeekLine { week, start, day_start }) => {
+            Ok(crate::settings::WorkWeekLine { week, start }) => {
                 self.mode = Mode::Normal;
-                let day_start = day_start.unwrap_or(self.day_start);
-                self.day_start = day_start;
                 // a start date counts from the Monday of its week
                 let from = start.map_or(from, monday_of);
                 // from then on: later changes are replaced, earlier weeks stay as they were
@@ -630,13 +626,39 @@ impl App {
                 };
                 if let Err(e) = saved.and_then(|()| self.save_setting(|s| {
                     s.work_weeks = weeks;
-                    s.day_start = day_start;
                 })) {
                     self.toast(Level::Error, t!("toast.settings_not_saved", error = e));
                     return;
                 }
                 let hours = crate::hours::fmt_hm(week.iter().sum());
                 self.toast(Level::Info, t!("toast.work_week", hours = hours, date = crate::i18n::date(from, "%-d %B")));
+            }
+            Err(e) => *error = Some(e),
+        }
+    }
+
+    /// F7: change the time a working day starts (only when nothing else is going on).
+    pub fn open_day_start(&mut self) {
+        if self.draft.is_none() && matches!(self.mode, Mode::Normal) {
+            let mut input = LineInput::default();
+            input.set(&crate::settings::format_time(self.day_start));
+            self.mode = Mode::DayStart { input, error: None };
+        }
+    }
+
+    /// The day start asked for: keep it, or say what's wrong. It applies to entries booked
+    /// from now on; the ones already booked stay where they are.
+    pub fn confirm_day_start(&mut self, text: &str) {
+        let Mode::DayStart { error, .. } = &mut self.mode else { return };
+        match crate::settings::parse_day_start(text) {
+            Ok(time) => {
+                self.mode = Mode::Normal;
+                self.day_start = time;
+                if let Err(e) = self.save_setting(|s| s.day_start = time) {
+                    self.toast(Level::Error, t!("toast.settings_not_saved", error = e));
+                    return;
+                }
+                self.toast(Level::Info, t!("toast.day_start", time = crate::settings::format_time(time)));
             }
             Err(e) => *error = Some(e),
         }
@@ -1798,6 +1820,25 @@ impl App {
                 }
                 return;
             }
+            Mode::DayStart { input, .. } => {
+                match key.code {
+                    KeyCode::Enter => {
+                        let text = input.text();
+                        self.confirm_day_start(&text);
+                    }
+                    KeyCode::Esc | KeyCode::F(7) => self.mode = Mode::Normal,
+                    KeyCode::Backspace => input.backspace(),
+                    KeyCode::Delete => input.delete(),
+                    KeyCode::Left => input.left(),
+                    KeyCode::Right => input.right(),
+                    KeyCode::Home => input.home(),
+                    KeyCode::End => input.end(),
+                    KeyCode::Char('u') if ctrl => input.clear(),
+                    KeyCode::Char(c) if !ctrl && !alt => input.insert(c),
+                    _ => {}
+                }
+                return;
+            }
             Mode::WorkWeek { input, flag, .. } => {
                 match key.code {
                     // the checkbox
@@ -1935,6 +1976,7 @@ impl App {
             KeyCode::F(2) => self.panel = !self.panel,
             KeyCode::F(3) => self.open_language(),
             KeyCode::F(4) => self.open_work_week(),
+            KeyCode::F(7) => self.open_day_start(),
             KeyCode::F(5) => self.toggle_dismiss(self.date),
             KeyCode::F(6) => self.jump_underbooked(),
             KeyCode::Char('?') if self.input.is_empty() => self.mode = Mode::Help,
@@ -2107,7 +2149,7 @@ mod tests {
         let mut h = Harness::new();
         h.key(KeyCode::F(4));
         let Mode::WorkWeek { input, .. } = &h.app.mode else { panic!("{:?}", h.app.mode) };
-        assert_eq!(input.text(), "8 8 8 8 8 @8:30", "starts as the current week, with the time a day starts");
+        assert_eq!(input.text(), "8 8 8 8 8", "starts as the current week");
         ctrl(&mut h, 'u');
         h.typ("8 8 8");
         h.key(KeyCode::Enter);
@@ -2143,7 +2185,7 @@ mod tests {
         assert_eq!(h.app.day_target(d(11, 6)), 8.0, "the weeks before it keep the default");
         // the popup starts as the week in force now
         h.key(KeyCode::F(4));
-        assert!(matches!(&h.app.mode, Mode::WorkWeek { input, from, .. } if input.text() == "8 8 8 8 0 @8:30" && *from == d(11, 23)));
+        assert!(matches!(&h.app.mode, Mode::WorkWeek { input, from, .. } if input.text() == "8 8 8 8 0" && *from == d(11, 23)));
         h.key(KeyCode::Esc);
         // a start date (any day of the week counts from its Monday) leaves the weeks before it alone
         set(&mut h, "6 6 6 6 6 9-12-2026");
@@ -2263,10 +2305,11 @@ mod tests {
         h.typ("rensa 2");
         h.key(KeyCode::Enter);
         assert_eq!(h.backend.posted[2]["start_date"], format!("{day} 11:00:00").as_str());
-        // the time a day starts is a setting, in the work week popup
-        h.key(KeyCode::F(4));
+        // the time a day starts is a setting of its own (F7)
+        h.key(KeyCode::F(7));
+        assert!(matches!(&h.app.mode, Mode::DayStart { input, .. } if input.text() == "8:30"));
         ctrl(&mut h, 'u');
-        h.typ("8 8 8 8 8 @9:15");
+        h.typ("9:15");
         h.key(KeyCode::Enter);
         assert!(matches!(h.app.mode, Mode::Normal));
         assert_eq!(h.app.day_start, NaiveTime::from_hms_opt(9, 15, 0).unwrap());
@@ -2276,12 +2319,12 @@ mod tests {
         let day = (today() - Duration::days(1)).format("%Y-%m-%d").to_string();
         assert!(h.backend.posted[3]["start_date"].as_str().unwrap().starts_with(&day));
         // the popup shows the time as it is now, and a bad one is an error
-        h.key(KeyCode::F(4));
-        assert!(matches!(&h.app.mode, Mode::WorkWeek { input, .. } if input.text() == "8 8 8 8 8 @9:15"));
+        h.key(KeyCode::F(7));
+        assert!(matches!(&h.app.mode, Mode::DayStart { input, .. } if input.text() == "9:15"));
         ctrl(&mut h, 'u');
-        h.typ("8 8 8 8 8 @25");
+        h.typ("25");
         h.key(KeyCode::Enter);
-        assert!(matches!(&h.app.mode, Mode::WorkWeek { error: Some(_), .. }));
+        assert!(matches!(&h.app.mode, Mode::DayStart { error: Some(_), .. }));
         assert_eq!(h.app.day_start, NaiveTime::from_hms_opt(9, 15, 0).unwrap());
     }
 

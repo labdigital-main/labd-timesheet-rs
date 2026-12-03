@@ -146,6 +146,27 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
             let before: String = text.chars().take(input.cursor()).collect();
             f.set_cursor_position(Position { x: inner.x + 2 + before.width() as u16, y: inner.y });
         }
+        Mode::DayStart { input, error } => {
+            let q = t!("daystart.title");
+            let r = centered(area, (q.width() as u16 + 8).clamp(44, 80), 7);
+            f.render_widget(Clear, r);
+            let title = format!(" {q} ");
+            let block = popup_block(&title, ACCENT)
+                .title_bottom(Line::from(Span::styled(format!(" {} ", t!("daystart.keys")), Style::new().fg(DIM))).centered());
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            let text = input.text();
+            let lines = vec![
+                Line::from(vec![Span::styled("❯ ", Style::new().fg(ACCENT)), Span::raw(text.clone())]),
+                match error {
+                    Some(e) => Line::from(Span::styled(format!("✗ {e}"), Style::new().fg(ERR))),
+                    None => Line::from(Span::styled(t!("daystart.hint"), Style::new().fg(DIM))),
+                },
+            ];
+            f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }), inner);
+            let before: String = text.chars().take(input.cursor()).collect();
+            f.set_cursor_position(Position { x: inner.x + 2 + before.width() as u16, y: inner.y });
+        }
         Mode::Normal => {}
     }
 }
@@ -919,7 +940,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         k("tag/service …", &t!("help.service")),
         k("^P  ^O", &t!("help.planning_calendar")),
         k("F2  F3", &t!("help.panel_language")),
-        k("F4  F5  F6", &t!("help.work_week_dismiss")),
+        k("F4  F7  F5  F6", &t!("help.work_week_dismiss")),
         h(&t!("help.hours")),
         k("1  1.30  1:30", "1h · 1h30 · 1h30"),
         k(".20  20  90m", &t!("help.minutes")),

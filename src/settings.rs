@@ -108,23 +108,15 @@ pub struct WorkWeekLine {
     pub week: WorkWeek,
     /// the day it starts to apply from (`15-1-2027`: day first, or `2027-01-15`)
     pub start: Option<NaiveDate>,
-    /// the time a day starts (`@8:30`, or `@9`)
-    pub day_start: Option<NaiveTime>,
 }
 
-/// The week, then optionally a start date and the time a day starts, in either order:
-/// `8 8 8 8 0`, `8 8 8 8 0 15-1-2027`, `8 8 8 8 0 @9:00`, `8 8 8 8 0 15-1-2027 @9:00`.
+/// The week, then optionally a start date: `8 8 8 8 0`, `8 8 8 8 0 15-1-2027`.
 pub fn parse_work_week_from(text: &str) -> Result<WorkWeekLine, String> {
     let mut parts: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).collect();
-    let (mut start, mut day_start) = (None, None);
-    // peel the optional parts off the end (a date has a - or /, a time starts with @)
+    let mut start = None;
+    // peel the optional date off the end (it has a - or /)
     while let Some(last) = parts.last().copied() {
-        if let Some(time) = last.strip_prefix('@') {
-            if day_start.is_some() {
-                break;
-            }
-            day_start = Some(parse_time(time).ok_or_else(|| crate::t!("workweek.error_time", value = last))?);
-        } else if last.contains(['-', '/']) {
+        if last.contains(['-', '/']) {
             if start.is_some() {
                 break;
             }
@@ -140,10 +132,15 @@ pub fn parse_work_week_from(text: &str) -> Result<WorkWeekLine, String> {
         }
         parts.pop();
     }
-    Ok(WorkWeekLine { week: parse_work_week(&parts.join(" "))?, start, day_start })
+    Ok(WorkWeekLine { week: parse_work_week(&parts.join(" "))?, start })
 }
 
-/// `8:30`, `08:30` or `9`: hours 0 to 23, minutes 0 to 59.
+/// The time a day starts, typed as `8:30`, `08:30` or `9`: hours 0 to 23, minutes 0 to 59.
+pub fn parse_day_start(text: &str) -> Result<NaiveTime, String> {
+    let text = text.trim();
+    parse_time(text).ok_or_else(|| crate::t!("daystart.error", value = text))
+}
+
 fn parse_time(text: &str) -> Option<NaiveTime> {
     let (h, m) = text.split_once(':').unwrap_or((text, "0"));
     let digits = |s: &str| !s.is_empty() && s.len() <= 2 && s.chars().all(|c| c.is_ascii_digit());
@@ -229,24 +226,27 @@ mod tests {
     }
 
     #[test]
+    fn the_day_start_is_a_time() {
+        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        assert_eq!(parse_day_start("9").unwrap(), t(9, 0));
+        assert_eq!(parse_day_start(" 08:30 ").unwrap(), t(8, 30));
+        assert_eq!(parse_day_start("9:15").unwrap(), t(9, 15));
+        for bad in ["", "25", "8:75", "soon", "@9", "9:5:1", "-1"] {
+            assert!(parse_day_start(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(format_time(t(9, 5)), "9:05");
+    }
+
+    #[test]
     fn a_start_date_may_follow() {
         let d = |y, m, n| NaiveDate::from_ymd_opt(y, m, n).unwrap();
         let line = |text| parse_work_week_from(text).unwrap();
-        assert_eq!(line("8 8 8 8 0"), WorkWeekLine { week: [8.0, 8.0, 8.0, 8.0, 0.0], start: None, day_start: None });
+        assert_eq!(line("8 8 8 8 0"), WorkWeekLine { week: [8.0, 8.0, 8.0, 8.0, 0.0], start: None });
         assert_eq!(line("8 8 8 8 0 15-1-2027").start, Some(d(2027, 1, 15)));
         assert_eq!(line("8 8 8 8 0 2027-01-15").start, Some(d(2027, 1, 15)));
-        let (nine, half) = (NaiveTime::from_hms_opt(9, 0, 0).unwrap(), NaiveTime::from_hms_opt(8, 30, 0).unwrap());
-        assert_eq!(line("36, 1/2/2027"), WorkWeekLine { week: [7.2; 5], start: Some(d(2027, 2, 1)), day_start: None });
-        // the time a day starts, with or without a date, in either order
-        assert_eq!(line("8 8 8 8 0 @9").day_start, Some(nine));
-        assert_eq!(line("8 8 8 8 0 @08:30").day_start, Some(half));
-        let both = line("8 8 8 8 0 15-1-2027 @9:00");
-        assert_eq!((both.start, both.day_start), (Some(d(2027, 1, 15)), Some(nine)));
-        let both = line("8 8 8 8 0 @9:00 15-1-2027");
-        assert_eq!((both.start, both.day_start), (Some(d(2027, 1, 15)), Some(nine)));
-        for bad in ["8 8 8 8 0 @", "8 8 8 8 0 @25", "8 8 8 8 0 @8:75", "8 8 8 8 0 @soon", "8 8 8 8 0 @9 @10"] {
-            assert!(parse_work_week_from(bad).is_err(), "{bad:?}");
-        }
+        assert_eq!(line("36, 1/2/2027"), WorkWeekLine { week: [7.2; 5], start: Some(d(2027, 2, 1)) });
+        // the time a day starts isn't part of this line
+        assert!(parse_work_week_from("8 8 8 8 0 @9").is_err());
         for bad in ["8 8 8 8 0 15-13-2027", "8 8 8 8 0 15-1-27", "8 8 8 8 0 1-1-1999", "8 8 8 8 0 soon-ish", "15-1-2027", "8 8 8 15-1-2027"] {
             assert!(parse_work_week_from(bad).is_err(), "{bad:?}");
         }
