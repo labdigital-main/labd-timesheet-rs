@@ -2022,7 +2022,7 @@ mod tests {
     #[test]
     fn flagging_is_a_checkbox_in_the_work_week_popup() {
         let mut h = harness();
-        assert!(h.state().app.flag_underbooked);
+        assert!(!h.state().app.flag_underbooked, "off by default");
         h.get_by_label("Work week…").click();
         settle(&mut h);
         h.get_by_label("Flag underbooked days").click();
@@ -2030,7 +2030,7 @@ mod tests {
         h.get_by_label("Save").click();
         settle(&mut h);
         assert!(matches!(h.state().app.mode, Mode::Normal));
-        assert!(!h.state().app.flag_underbooked);
+        assert!(h.state().app.flag_underbooked);
     }
 
     #[test]

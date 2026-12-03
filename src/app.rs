@@ -404,6 +404,7 @@ fn job_key(job: &Job) -> String {
 
 impl App {
     pub fn new(cfg: Config, cache: Cache, today: NaiveDate) -> Self {
+        let flag_underbooked = cfg.flag_underbooked;
         let mut app = App {
             cfg,
             cache,
@@ -448,7 +449,7 @@ impl App {
             in_window: false,
             language: crate::i18n::Choice::System,
             work_weeks: BTreeMap::new(),
-            flag_underbooked: true,
+            flag_underbooked,
             dismissed: BTreeSet::new(),
             quit: false,
         };
@@ -474,7 +475,6 @@ impl App {
     /// Take the saved work week and dismissals (not the language: that has its own path).
     pub fn use_settings(&mut self, s: crate::settings::Settings) {
         self.work_weeks = s.work_weeks;
-        self.flag_underbooked = s.flag_underbooked;
         // a dismissal older than the flag window can't matter any more
         let oldest = self.today - Duration::days(FLAG_DAYS_BACK);
         self.dismissed = s.dismissed.into_iter().filter(|d| *d >= oldest).collect();
@@ -608,10 +608,14 @@ impl App {
                 self.work_weeks.insert(from, week);
                 self.flag_underbooked = flag;
                 let weeks = self.work_weeks.clone();
-                if let Err(e) = self.save_setting(|s| {
-                    s.work_weeks = weeks;
-                    s.flag_underbooked = flag;
-                }) {
+                // the flag lives in ~/.timesheet; dry-run and demo save nothing
+                let saved = if self.dry_run || self.cfg.path.is_none() {
+                    self.cfg.flag_underbooked = flag;
+                    Ok(())
+                } else {
+                    self.cfg.set_flag_underbooked(flag).map_err(|e| format!("{e:#}"))
+                };
+                if let Err(e) = saved.and_then(|()| self.save_setting(|s| s.work_weeks = weeks)) {
                     self.toast(Level::Error, t!("toast.settings_not_saved", error = e));
                     return;
                 }
@@ -1918,6 +1922,8 @@ mod tests {
         let thursday = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
         h.app.today = thursday;
         h.app.date = thursday;
+        // flagging is off unless the config says so; the tests of the day states want it on
+        h.app.flag_underbooked = true;
         let hours = booked.iter().map(|(d, hours)| Hour { id: d.to_string(), hours: *hours, start_date: format!("{d} 00:00:00"), ..Default::default() }).collect();
         // only this week is known (the harness loaded the real weeks around today)
         h.app.weeks.clear();
@@ -2087,8 +2093,9 @@ mod tests {
     fn flagging_is_a_checkbox_in_the_work_week_popup() {
         let mut h = Harness::new();
         let d = |n| NaiveDate::from_ymd_opt(2026, 11, n).unwrap();
+        assert!(!h.app.flag_underbooked, "off unless ~/.timesheet says `[underbooked] flag=true`");
         week_with(&mut h, &[(d(23), 8.0), (d(24), 10.0), (d(25), 2.0)]);
-        assert!(h.app.flag_underbooked, "on unless turned off");
+        assert!(h.app.flag_underbooked);
         assert_eq!((h.app.day_state(d(25)), h.app.day_state(d(26))), (DayState::Missed, DayState::Due));
         // Tab ticks it off, Enter saves
         h.key(KeyCode::F(4));

@@ -15,7 +15,7 @@ pub const DAY_TARGET: f64 = 8.0;
 /// Hours expected on Monday to Friday (Saturday and Sunday: none).
 pub type WorkWeek = [f64; 5];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub language: Choice,
@@ -23,22 +23,9 @@ pub struct Settings {
     /// when empty): [`DAY_TARGET`] on every weekday
     #[serde(default)]
     pub work_weeks: BTreeMap<NaiveDate, WorkWeek>,
-    /// whether days under their target are flagged (orange today, red when past)
-    #[serde(default = "yes")]
-    pub flag_underbooked: bool,
     /// past days that may stay underbooked without being flagged
     #[serde(default)]
     pub dismissed: BTreeSet<NaiveDate>,
-}
-
-fn yes() -> bool {
-    true
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings { language: Choice::default(), work_weeks: BTreeMap::new(), flag_underbooked: true, dismissed: BTreeSet::new() }
-    }
 }
 
 /// The work week in force on a day.
@@ -139,9 +126,9 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"language":"nl"}"#).unwrap();
         assert_eq!(work_week_on(&s.work_weeks, NaiveDate::from_ymd_opt(2026, 11, 26).unwrap()), [8.0; 5]);
         assert!(s.dismissed.is_empty());
-        assert!(s.flag_underbooked, "flagging is on unless it was turned off");
         assert_eq!(serde_json::from_str::<Settings>("{}").unwrap(), Settings::default());
-        assert!(!serde_json::from_str::<Settings>(r#"{"flag_underbooked":false}"#).unwrap().flag_underbooked);
+        // flagging used to be kept here: the old key is ignored
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"flag_underbooked":false}"#).unwrap(), Settings::default());
     }
 
     #[test]
