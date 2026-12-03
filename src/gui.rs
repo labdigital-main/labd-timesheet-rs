@@ -7,7 +7,7 @@
 //! elsewhere), nothing is told by colour alone, and the window follows the
 //! system's light or dark mode.
 
-use crate::app::{App, Balance, DAY_TARGET, Level, Mode, ProjectRow};
+use crate::app::{App, Balance, DayState, Level, Mode, ProjectRow};
 use crate::hours::fmt_hm;
 use crate::review::Status;
 use crate::runtime::Runtime;
@@ -79,6 +79,8 @@ struct Gui {
     held: bool,
     /// the hours dialog's field
     hours_text: String,
+    /// the work week popup's field; None until it opens (then it starts as the current week)
+    work_week_text: Option<String>,
     /// where the input field is (the suggestions open above it)
     field_rect: Option<egui::Rect>,
 }
@@ -405,6 +407,19 @@ fn flag_rect(r: &egui::Response, pad: f32) -> egui::Rect {
     )
 }
 
+/// The left part of a row that keeps `right_width` free at its right end: it wraps inside
+/// what's left, so what is at the right stays at the edge however narrow the window gets.
+/// Use inside `ui.horizontal_top`, then add the right part.
+fn wrapping_left(ui: &mut egui::Ui, right_width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let width = (ui.available_width() - right_width - ui.spacing().item_spacing.x).max(120.0);
+    let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+    ui.allocate_ui_with_layout(egui::vec2(width, ui.spacing().interact_size.y), layout, |ui| {
+        // the whole width, not only what's in it: that is what keeps the right part at the edge
+        ui.set_min_width(width);
+        add(ui);
+    });
+}
+
 /// [`language_menu`] at the right end of the current row: pushed right with
 /// space, so it's still built after what's left of it (reading order). On its
 /// own line when the row has no room.
@@ -471,6 +486,15 @@ fn project_card(ui: &mut egui::Ui, r: &ProjectRow, grouped: bool) {
             ui.add(bar);
         }
     });
+}
+
+/// How wide a button with this text is.
+fn button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let label = egui::WidgetText::from(text.to_string())
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
+        .size()
+        .x;
+    label + 2.0 * ui.spacing().button_padding.x
 }
 
 /// The login page's address, to open again or copy (the browser may not have opened).
@@ -549,7 +573,7 @@ impl Gui {
     fn new(app: App, rt: Runtime) -> Gui {
         let mut app = app;
         app.in_window = true;
-        Gui { app, rt, line: String::new(), synced: String::new(), filter: String::new(), focus_input: true, styled: false, held: false, hours_text: String::new(), field_rect: None }
+        Gui { app, rt, line: String::new(), synced: String::new(), filter: String::new(), focus_input: true, styled: false, held: false, hours_text: String::new(), work_week_text: None, field_rect: None }
     }
 
     /// Text a little larger than egui's default, for legibility.
@@ -730,6 +754,8 @@ fn tone(ui: &egui::Ui, kind: Tone) -> Color32 {
         (Tone::Err, false) => Color32::from_rgb(0xb4, 0x23, 0x18),
         (Tone::Leave, true) => brand::LILAC,
         (Tone::Leave, false) => Color32::from_rgb(0x6b, 0x2f, 0xb3),
+        (Tone::Over, true) => Color32::from_rgb(0x5e, 0xd6, 0xd0),
+        (Tone::Over, false) => Color32::from_rgb(0x0a, 0x6c, 0x7a),
     }
 }
 
@@ -739,6 +765,8 @@ enum Tone {
     Warn,
     Err,
     Leave,
+    /// more than expected: close to green, but not the same
+    Over,
 }
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -812,7 +840,7 @@ impl Gui {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
         let typing = ctx.memory(|m| m.focused()).is_some_and(|id| {
-            id == egui::Id::unique("entry_line") || id == egui::Id::unique("picker_filter") || id == egui::Id::unique("hours_field")
+            id == egui::Id::unique("entry_line") || id == egui::Id::unique("picker_filter") || id == egui::Id::unique("hours_field") || id == egui::Id::unique("work_week_field")
         });
         let modal = !matches!(self.app.mode, Mode::Normal);
         for ev in events {
@@ -828,6 +856,9 @@ impl Gui {
                 Key::F1 => Some(key(KeyCode::F(1))),
                 Key::F2 => Some(key(KeyCode::F(2))),
                 Key::F3 => Some(key(KeyCode::F(3))),
+                Key::F4 => Some(key(KeyCode::F(4))),
+                Key::F5 => Some(key(KeyCode::F(5))),
+                Key::F6 => Some(key(KeyCode::F(6))),
                 Key::PageUp if !modal && modifiers.shift => Some(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
                 Key::PageDown if !modal && modifiers.shift => Some(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)),
                 Key::PageUp if !modal => Some(key(KeyCode::PageUp)),
@@ -860,18 +891,22 @@ impl Gui {
     /// reading order, which is also the order of Tab and of screen readers.
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Lazy").on_hover_text(TAGLINE);
-            match &self.app.employee {
-                Some(e) => ui.label(&e.name),
-                None if self.app.init_error => ui.colored_label(tone(ui, Tone::Err), t!("gui.offline")),
-                None => ui.label(t!("ui.connecting")),
-            };
-            if self.app.dry_run {
-                ui.label(RichText::new(format!(" {} ", t!("gui.dry_run"))).strong().background_color(tone(ui, Tone::Warn)).color(Color32::BLACK));
-            }
+        // the language stays at the right edge; who you are wraps in what's left
+        ui.horizontal_top(|ui| {
+            let menu = LANGUAGE_MENU_WIDTH;
+            wrapping_left(ui, menu, |ui| {
+                ui.heading("Lazy").on_hover_text(TAGLINE);
+                match &self.app.employee {
+                    Some(e) => ui.label(&e.name),
+                    None if self.app.init_error => ui.colored_label(tone(ui, Tone::Err), t!("gui.offline")),
+                    None => ui.label(t!("ui.connecting")),
+                };
+                if self.app.dry_run {
+                    ui.label(RichText::new(format!(" {} ", t!("gui.dry_run"))).strong().background_color(tone(ui, Tone::Warn)).color(Color32::BLACK));
+                }
+            });
             let mut choice = self.app.language;
-            if language_menu_at_right(ui, &mut choice, true) {
+            if ui.horizontal(|ui| language_menu(ui, &mut choice, true)).inner {
                 self.app.set_language(choice);
             }
         });
@@ -881,36 +916,46 @@ impl Gui {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            let date = self.app.date;
-            if ui.button(t!("gui.previous_day")).on_hover_text("Page Up").clicked() {
-                self.app.set_date(date - Duration::days(1));
-            }
-            if ui.button(t!("gui.today")).on_hover_text(shortcut("T")).clicked() {
-                self.app.set_date(self.app.today);
-            }
-            let next = ui.add_enabled(date < self.app.today, egui::Button::new(t!("gui.next_day"))).on_hover_text("Page Down");
-            if next.clicked() {
-                self.app.set_date(date + Duration::days(1));
-            }
-            ui.separator();
-            if ui.button(t!("gui.planned")).on_hover_text(t!("gui.planned_hint", key = shortcut("P"))).clicked() {
-                self.app.on_key(ctrl('p'));
-            }
-            if ui.button(t!("gui.calendar")).on_hover_text(t!("gui.calendar_hint", key = shortcut("O"))).clicked() {
-                self.app.on_key(ctrl('o'));
-            }
-            if ui.button(t!("gui.refresh")).on_hover_text(shortcut("R")).clicked() {
-                self.app.on_key(ctrl('r'));
-            }
-            let panel = if self.app.panel { t!("gui.hide_panel") } else { t!("gui.show_panel") };
-            if ui.button(panel).on_hover_text("F2").clicked() {
-                self.app.panel = !self.app.panel;
-            }
-            if ui.button(t!("gui.help")).on_hover_text("F1").clicked() {
-                self.app.mode = Mode::Help;
+        // Work week… (a setting, not something done every day) stays at the right edge, below
+        // the language menu; the other buttons wrap in what's left
+        ui.horizontal_top(|ui| {
+            let work_week = t!("gui.work_week");
+            wrapping_left(ui, button_width(ui, &work_week), |ui| self.toolbar_buttons(ui));
+            if ui.button(work_week).on_hover_text(t!("gui.work_week_hint", key = "F4")).clicked() {
+                self.app.open_work_week();
             }
         });
+    }
+
+    fn toolbar_buttons(&mut self, ui: &mut egui::Ui) {
+        let date = self.app.date;
+        if ui.button(t!("gui.previous_day")).on_hover_text("Page Up").clicked() {
+            self.app.set_date(date - Duration::days(1));
+        }
+        if ui.button(t!("gui.today")).on_hover_text(shortcut("T")).clicked() {
+            self.app.set_date(self.app.today);
+        }
+        let next = ui.add_enabled(date < self.app.today, egui::Button::new(t!("gui.next_day"))).on_hover_text("Page Down");
+        if next.clicked() {
+            self.app.set_date(date + Duration::days(1));
+        }
+        ui.separator();
+        if ui.button(t!("gui.planned")).on_hover_text(t!("gui.planned_hint", key = shortcut("P"))).clicked() {
+            self.app.on_key(ctrl('p'));
+        }
+        if ui.button(t!("gui.calendar")).on_hover_text(t!("gui.calendar_hint", key = shortcut("O"))).clicked() {
+            self.app.on_key(ctrl('o'));
+        }
+        if ui.button(t!("gui.refresh")).on_hover_text(shortcut("R")).clicked() {
+            self.app.on_key(ctrl('r'));
+        }
+        let panel = if self.app.panel { t!("gui.hide_panel") } else { t!("gui.show_panel") };
+        if ui.button(panel).on_hover_text("F2").clicked() {
+            self.app.panel = !self.app.panel;
+        }
+        if ui.button(t!("gui.help")).on_hover_text("F1").clicked() {
+            self.app.mode = Mode::Help;
+        }
     }
 
     // ------------------------------------------------------------ week
@@ -921,7 +966,20 @@ impl Gui {
         ui.horizontal(|ui| {
             self.week_arrows(ui);
             ui.heading(t!("gui.week", week = self.app.date.iso_week().week()));
-            ui.label(t!("gui.week_booked", booked = fmt_hm(total), target = fmt_hm(DAY_TARGET * 5.0)));
+            let target = self.app.week_target();
+            let booked = t!("gui.week_booked", booked = fmt_hm(total), target = fmt_hm(target));
+            if total > target + 0.01 {
+                ui.colored_label(tone(ui, Tone::Over), booked);
+            } else {
+                ui.label(booked);
+            }
+            let missed = self.app.underbooked_this_week();
+            if missed > 0 {
+                let text = RichText::new(t!("ui.underbooked", count = missed)).color(tone(ui, Tone::Err));
+                if ui.small_button(text).on_hover_text(t!("gui.underbooked_hint", key = "F6")).clicked() {
+                    self.app.jump_underbooked();
+                }
+            }
             if self.app.loading_week() {
                 ui.spinner();
             }
@@ -929,20 +987,43 @@ impl Gui {
         ui.columns(7, |cols| {
             for (i, col) in cols.iter_mut().enumerate() {
                 let d = monday + Duration::days(i as i64);
-                let (work, leave) = self.day_totals(d);
+                let (work, leave) = self.app.day_split(d).unwrap_or_default();
                 let hours = work + leave;
                 let future = d > self.app.today;
+                let state = self.app.day_state(d);
+                let target = self.app.day_target(d);
+                // green when done, orange today, red when missed; a day off is dimmed
+                let flag = match state {
+                    DayState::Done => Some(Tone::Ok),
+                    DayState::Over => Some(Tone::Over),
+                    DayState::Due => Some(Tone::Warn),
+                    DayState::Missed => Some(Tone::Err),
+                    _ => None,
+                };
                 let label = format!("{}\n{}", crate::i18n::date(d, "%a %-d"), if hours > 0.0 { fmt_hm(hours) } else { "–".into() });
+                let label = match (flag, state) {
+                    (Some(t), DayState::Due | DayState::Missed | DayState::Over) => RichText::new(label).color(tone(col, t)),
+                    (_, DayState::Inactive) => RichText::new(label).weak(),
+                    _ => RichText::new(label),
+                };
                 let resp = col.add_enabled(!future, egui::Button::selectable(d == self.app.date, label).min_size(egui::vec2(col.available_width(), 44.0)));
-                let resp = resp.on_hover_text(t!("gui.day_logged", day = crate::i18n::date(d, "%A %-d %B"), hours = fmt_hm(hours)));
+                let mut tip = t!("gui.day_logged", day = crate::i18n::date(d, "%A %-d %B"), hours = fmt_hm(hours));
+                if state == DayState::Inactive {
+                    tip = format!("{tip} · {}", t!("gui.day_off"));
+                }
+                let resp = resp.on_hover_text(tip);
                 if resp.clicked() {
                     self.app.set_date(d);
                 }
-                if d.weekday().number_from_monday() <= 5 || hours > 0.0 {
-                    let frac = (hours / DAY_TARGET).min(1.0) as f32;
+                // no bar for a day still to come with nothing booked: it isn't underbooked, just not
+                // here yet (only leave can be booked ahead)
+                if (target > 0.0 || hours > 0.0) && !(future && hours <= 0.0) {
+                    let frac = if target > 0.0 { (hours / target).min(1.0) as f32 } else { 1.0 };
                     let mut bar = egui::ProgressBar::new(frac).desired_height(6.0);
-                    if hours >= DAY_TARGET - 0.01 {
-                        bar = bar.fill(tone(col, Tone::Ok));
+                    if let Some(t) = flag {
+                        bar = bar.fill(tone(col, t));
+                    } else if future {
+                        bar = bar.fill(tone(col, Tone::Leave));
                     }
                     col.add(bar);
                 }
@@ -970,26 +1051,44 @@ impl Gui {
         }
     }
 
-    fn day_totals(&self, d: chrono::NaiveDate) -> (f64, f64) {
-        let mut work = 0.0;
-        let mut leave = 0.0;
-        for h in self.app.day_entries_on(d) {
-            if h.is_leave() { leave += h.hours } else { work += h.hours }
-        }
-        (work, leave)
-    }
-
     // ------------------------------------------------------------ day
 
     fn day(&mut self, ui: &mut egui::Ui) {
-        let (work, leave) = self.day_totals(self.app.date);
+        let (work, leave) = self.app.day_split(self.app.date).unwrap_or_default();
         let total = work + leave;
+        let date = self.app.date;
+        let state = self.app.day_state(date);
+        let target = self.app.day_target(date);
         ui.horizontal(|ui| {
-            ui.heading(crate::i18n::date(self.app.date, "%A %-d %B"));
-            if total >= DAY_TARGET - 0.01 {
-                ui.colored_label(tone(ui, Tone::Ok), t!("gui.day_complete", hours = fmt_hm(total)));
-            } else {
-                ui.label(format!("{} · {}", t!("ui.logged", hours = fmt_hm(total)), t!("ui.to_go", hours = fmt_hm(DAY_TARGET - total))));
+            ui.heading(crate::i18n::date(date, "%A %-d %B"));
+            match state {
+                DayState::Done => {
+                    ui.colored_label(tone(ui, Tone::Ok), t!("gui.day_complete", hours = fmt_hm(total)));
+                }
+                DayState::Inactive => {
+                    ui.label(t!("ui.logged", hours = fmt_hm(total)));
+                }
+                DayState::Over => {
+                    ui.colored_label(tone(ui, Tone::Over), t!("ui.logged", hours = fmt_hm(total)));
+                }
+                _ => {
+                    let text = format!("{} · {}", t!("ui.logged", hours = fmt_hm(total)), t!("ui.to_go", hours = fmt_hm(target - total)));
+                    match state {
+                        DayState::Due => ui.colored_label(tone(ui, Tone::Warn), text),
+                        DayState::Missed => ui.colored_label(tone(ui, Tone::Err), text),
+                        _ => ui.label(text),
+                    };
+                }
+            }
+            if state == DayState::Missed {
+                if ui.button(t!("gui.dismiss_day")).on_hover_text(t!("gui.dismiss_day_hint", key = "F5")).clicked() {
+                    self.app.toggle_dismiss(date);
+                }
+            } else if state == DayState::Dismissed {
+                ui.label(RichText::new(t!("gui.dismissed")).weak());
+                if ui.button(t!("gui.flag_again")).on_hover_text("F5").clicked() {
+                    self.app.toggle_dismiss(date);
+                }
             }
         });
         let entries: Vec<_> = self.app.day_entries().into_iter().cloned().collect();
@@ -1213,12 +1312,12 @@ impl Gui {
         ui.separator();
         ui.add_space(2.0);
         // the week's total first, on a band of its own: this is the answer, the rest is the detail
-        let target = DAY_TARGET * 5.0;
+        let target = self.app.week_target();
         let band = ui.visuals().widgets.inactive.weak_bg_fill;
         egui::Frame::new().fill(band).corner_radius(6).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let booked = semibold(&t!("gui.total_booked", booked = fmt_hm(b.booked), target = fmt_hm(target)), 16.0);
-            ui.label(booked);
+            ui.label(if b.booked > target + 0.01 { booked.color(tone(ui, Tone::Over)) } else { booked });
             if target > 0.0 {
                 ui.add(egui::ProgressBar::new((b.booked / target).min(1.0) as f32).desired_height(6.0));
             }
@@ -1293,6 +1392,9 @@ impl Gui {
                         (shortcut("R"), t!("help.refresh")),
                         ("F2".into(), t!("gui.help_panel")),
                         ("F3".into(), t!("gui.help_language")),
+                        ("F4".into(), t!("gui.help_work_week")),
+                        ("F5".into(), t!("gui.help_dismiss")),
+                        ("F6".into(), t!("help.next_underbooked")),
                         ("Tab / Shift+Tab".into(), t!("gui.help_tab")),
                     ];
                     egui::Grid::new("help_keys").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
@@ -1381,6 +1483,50 @@ impl Gui {
                 }
                 if !matches!(self.app.mode, Mode::Hours { .. }) {
                     self.hours_text.clear();
+                }
+            }
+            Mode::WorkWeek { error, from, flag, .. } => {
+                let mut flag = flag;
+                let mut go = false;
+                let mut cancel = false;
+                let current = match &self.app.mode {
+                    Mode::WorkWeek { input, .. } => input.text(),
+                    _ => String::new(),
+                };
+                let text = self.work_week_text.get_or_insert(current);
+                let r = egui::Modal::new(egui::Id::unique("work_week")).show(ctx, |ui| {
+                    let label = ui.heading(t!("workweek.title"));
+                    let resp = ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique("work_week_field")).hint_text(t!("workweek.hint")));
+                    let resp = resp.labelled_by(label.id);
+                    if !resp.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                        resp.request_focus();
+                    }
+                    ui.label(RichText::new(t!("workweek.hint")).weak());
+                    ui.label(RichText::new(t!("workweek.from", date = crate::i18n::date(from, "%-d %B"))).weak());
+                    ui.checkbox(&mut flag, t!("workweek.flag"));
+                    if let Some(e) = &error {
+                        ui.colored_label(tone(ui, Tone::Err), t!("gui.error", message = e));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        go = ui.button(t!("gui.save")).clicked();
+                        cancel = ui.button(t!("gui.cancel")).clicked();
+                    });
+                });
+                let text = self.work_week_text.clone().unwrap_or_default();
+                if let Mode::WorkWeek { input, flag: on, .. } = &mut self.app.mode {
+                    *on = flag;
+                    if input.text() != text {
+                        input.set(&text);
+                    }
+                }
+                if go {
+                    self.app.confirm_work_week(&text);
+                } else if cancel || r.should_close() {
+                    self.app.mode = Mode::Normal;
+                }
+                if !matches!(self.app.mode, Mode::WorkWeek { .. }) {
+                    self.work_week_text = None;
                 }
             }
             Mode::Language(sel) => {
@@ -1832,6 +1978,59 @@ mod tests {
         let oldest = today - chrono::Duration::days(crate::app::MAX_DAYS_BACK);
         assert!(h.state().app.date >= oldest);
         assert!(h.get_by_label("Previous week").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn work_week_button_is_at_the_right_of_the_toolbar() {
+        let mut h = harness();
+        let button = h.get_by_label("Work week…").rect();
+        let help = h.get_by_label("Help").rect();
+        assert!(button.left() > help.right(), "after the other buttons: {button:?} {help:?}");
+        assert!(button.right() > 1200.0 - 40.0, "at the right: {button:?}");
+        h.get_by_label("Work week…").click();
+        settle(&mut h);
+        assert!(matches!(h.state().app.mode, Mode::WorkWeek { .. }));
+    }
+
+    #[test]
+    fn language_and_work_week_stay_right_while_the_other_buttons_wrap() {
+        for width in [900.0, 640.0, 480.0, 380.0] {
+            let mut h = Harness::builder().with_size(egui::vec2(width, 700.0)).build_eframe(|_| {
+                let mut b = FakeBackend::demo();
+                b.delay = None;
+                let cfg = Config { user: "Demo User".into(), ..Default::default() };
+                let mut app = App::new(cfg.clone(), Cache::default(), chrono::Local::now().date_naive());
+                let rt = Runtime::start(&mut app, Box::new(b), cfg, true, false);
+                Gui::new(app, rt)
+            });
+            wait(&mut h, "connected", |g| g.app.employee.is_some());
+            let work_week = h.get_by_label("Work week…").rect();
+            let help = h.get_by_label("Help").rect();
+            let first = h.get_by_label("Previous day").rect();
+            assert!(work_week.right() > width - 40.0, "{width}: Work week at the right: {work_week:?}");
+            assert!(first.left() < 40.0, "{width}: the buttons start at the left: {first:?}");
+            assert!(work_week.left() >= first.left(), "{width}: {work_week:?}");
+            // never on top of one another
+            let overlaps = |a: egui::Rect, b: egui::Rect| a.intersects(b);
+            assert!(!overlaps(work_week, help), "{width}: {work_week:?} over {help:?}");
+            if width <= 480.0 {
+                assert!(help.top() > first.bottom() - 1.0, "{width}: Help wraps onto a later row: {help:?} {first:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn flagging_is_a_checkbox_in_the_work_week_popup() {
+        let mut h = harness();
+        assert!(h.state().app.flag_underbooked);
+        h.get_by_label("Work week…").click();
+        settle(&mut h);
+        h.get_by_label("Flag underbooked days").click();
+        settle(&mut h);
+        h.get_by_label("Save").click();
+        settle(&mut h);
+        assert!(matches!(h.state().app.mode, Mode::Normal));
+        assert!(!h.state().app.flag_underbooked);
     }
 
     #[test]

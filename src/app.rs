@@ -12,17 +12,20 @@ use crate::hours::{fmt_hm, parse_hours};
 use crate::input::LineInput;
 use crate::jira;
 use crate::resolve::{ProjectLookup, service_open};
+use crate::settings::WorkWeek;
 use crate::t;
 use crate::worker::{Event, Job, JobKind};
 use chrono::{Datelike, Duration, NaiveDate};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 pub const MAX_DAYS_BACK: i64 = 60;
-pub const DAY_TARGET: f64 = 8.0;
+/// Past days older than this aren't flagged as underbooked: by then hours are locked. The
+/// history the app reads at start-up, and how far back it goes, are the same.
+pub const FLAG_DAYS_BACK: i64 = MAX_DAYS_BACK;
 
 // ---------------------------------------------------------------- input parsing
 
@@ -255,7 +258,31 @@ pub enum Mode {
     Language(usize),
     /// asking how many hours: a tag (or project) was entered without them
     Hours { tag: String, input: LineInput, error: Option<String> },
+    /// asking for the hours of a work week (F4): `8 8 8 8 0`
+    /// `from`: the Monday of the week it starts to apply
+    /// `flag`: whether underbooked days are flagged (the popup's checkbox)
+    WorkWeek { input: LineInput, error: Option<String>, from: NaiveDate, flag: bool },
 }
+
+/// How a day stands against its target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DayState {
+    /// no hours expected (a weekend, a day off)
+    Inactive,
+    /// the target is met
+    Done,
+    /// more than the target
+    Over,
+    /// today, under the target: still time
+    Due,
+    /// a past day, under the target
+    Missed,
+    /// a past day under the target that the user dismissed
+    Dismissed,
+    /// nothing to say yet: a day to come, or hours not loaded
+    Open,
+}
+
 
 /// The languages to choose from: the system's, then each one.
 pub fn language_options() -> Vec<crate::i18n::Choice> {
@@ -351,6 +378,12 @@ pub struct App {
     pub in_window: bool,
     /// the language: the system's, or chosen (F3)
     pub language: crate::i18n::Choice,
+    /// hours expected Monday to Friday, from a Monday onwards (F4)
+    pub work_weeks: BTreeMap<NaiveDate, WorkWeek>,
+    /// whether days under their target are flagged: orange today, red when past (F4)
+    pub flag_underbooked: bool,
+    /// past days allowed to stay underbooked (F5)
+    pub dismissed: BTreeSet<NaiveDate>,
     pub quit: bool,
 }
 
@@ -414,6 +447,9 @@ impl App {
             dry_run: false,
             in_window: false,
             language: crate::i18n::Choice::System,
+            work_weeks: BTreeMap::new(),
+            flag_underbooked: true,
+            dismissed: BTreeSet::new(),
             quit: false,
         };
         app.send(Job::Init { from: today - Duration::days(MAX_DAYS_BACK), to: today });
@@ -433,6 +469,157 @@ impl App {
             return;
         }
         self.toast(Level::Info, t!("toast.language", lang = language_label(choice)));
+    }
+
+    /// Take the saved work week and dismissals (not the language: that has its own path).
+    pub fn use_settings(&mut self, s: crate::settings::Settings) {
+        self.work_weeks = s.work_weeks;
+        self.flag_underbooked = s.flag_underbooked;
+        // a dismissal older than the flag window can't matter any more
+        let oldest = self.today - Duration::days(FLAG_DAYS_BACK);
+        self.dismissed = s.dismissed.into_iter().filter(|d| *d >= oldest).collect();
+    }
+
+    /// Change a setting and keep it (except in dry-run or demo, which save nothing).
+    /// Returns whether it is saved or didn't need to be; says what went wrong if not.
+    fn save_setting(&mut self, change: impl FnOnce(&mut crate::settings::Settings)) -> Result<(), String> {
+        if self.dry_run || self.cfg.path.is_none() {
+            return Ok(());
+        }
+        crate::settings::update(change).map_err(|e| format!("{e:#}"))
+    }
+
+    /// The work week in force on a day.
+    pub fn work_week_on(&self, d: NaiveDate) -> WorkWeek {
+        crate::settings::work_week_on(&self.work_weeks, d)
+    }
+
+    /// Hours expected on a day: its place in the work week (none at weekends).
+    pub fn day_target(&self, d: NaiveDate) -> f64 {
+        self.work_week_on(d).get(d.weekday().num_days_from_monday() as usize).copied().unwrap_or(0.0)
+    }
+
+    /// Hours expected in the week on show.
+    pub fn week_target(&self) -> f64 {
+        self.work_week_on(self.monday()).iter().sum()
+    }
+
+    /// Hours booked on a day, as (work, leave); None while its week isn't loaded.
+    pub fn day_split(&self, d: NaiveDate) -> Option<(f64, f64)> {
+        let week = self.weeks.get(&monday_of(d))?;
+        let (mut work, mut leave) = (0.0, 0.0);
+        for h in week.iter().filter(|h| h.date() == Some(d)) {
+            if h.is_leave() { leave += h.hours } else { work += h.hours }
+        }
+        Some((work, leave))
+    }
+
+    /// Where a day stands: done, still due (today), missed (earlier), …
+    pub fn day_state(&self, d: NaiveDate) -> DayState {
+        let target = self.day_target(d);
+        if target <= 0.0 {
+            return DayState::Inactive;
+        }
+        let Some((work, leave)) = self.day_split(d) else { return DayState::Open };
+        let total = work + leave;
+        if work <= 0.0 && leave > 0.0 && leave >= target - 0.01 {
+            // a whole day off is a complete day, however much leave it is
+            DayState::Done
+        } else if total > target + 0.01 {
+            DayState::Over
+        } else if total >= target - 0.01 {
+            DayState::Done
+        } else if d > self.today || !self.flag_underbooked {
+            DayState::Open
+        } else if d == self.today {
+            DayState::Due
+        } else if (self.today - d).num_days() > FLAG_DAYS_BACK {
+            DayState::Open
+        } else if self.dismissed.contains(&d) {
+            DayState::Dismissed
+        } else {
+            DayState::Missed
+        }
+    }
+
+    /// F5, or the button: stop (or start again) flagging a past day as underbooked.
+    pub fn toggle_dismiss(&mut self, d: NaiveDate) {
+        let state = self.day_state(d);
+        let on = state == DayState::Missed;
+        if !on && state != DayState::Dismissed {
+            self.toast(Level::Info, t!("toast.dismiss_na"));
+            return;
+        }
+        if on { self.dismissed.insert(d) } else { self.dismissed.remove(&d) };
+        let day = crate::i18n::date(d, "%A %-d %B");
+        let oldest = self.today - Duration::days(FLAG_DAYS_BACK);
+        if let Err(e) = self.save_setting(|s| {
+            s.dismissed.retain(|x| *x >= oldest);
+            if on { s.dismissed.insert(d) } else { s.dismissed.remove(&d) };
+        }) {
+            self.toast(Level::Error, t!("toast.settings_not_saved", error = e));
+            return;
+        }
+        self.toast(Level::Info, if on { t!("toast.dismissed", day = day) } else { t!("toast.flagged", day = day) });
+    }
+
+    /// The past days still flagged as underbooked, oldest first (today isn't one).
+    pub fn underbooked_days(&self) -> Vec<NaiveDate> {
+        (1..=FLAG_DAYS_BACK).rev().map(|n| self.today - Duration::days(n)).filter(|d| self.day_state(*d) == DayState::Missed).collect()
+    }
+
+    /// Flagged days in the week on show.
+    pub fn underbooked_this_week(&self) -> usize {
+        let monday = self.monday();
+        (0..7).filter(|n| self.day_state(monday + Duration::days(*n)) == DayState::Missed).count()
+    }
+
+    /// F6: on to the next underbooked day after this one (the oldest when there is none later).
+    pub fn jump_underbooked(&mut self) {
+        let days = self.underbooked_days();
+        match days.iter().find(|d| **d > self.date).or(days.first()) {
+            Some(d) => self.set_date(*d),
+            None if !self.flag_underbooked => self.toast(Level::Info, t!("toast.flagging_off")),
+            None => self.toast(Level::Info, t!("toast.no_underbooked")),
+        }
+    }
+
+    /// F4: change the work week, from this week onwards unless a start date is typed (only
+    /// when nothing else is going on).
+    pub fn open_work_week(&mut self) {
+        if self.draft.is_none() && matches!(self.mode, Mode::Normal) {
+            let mut input = LineInput::default();
+            input.set(&crate::settings::format_work_week(&self.work_week_on(self.today)));
+            self.mode = Mode::WorkWeek { input, error: None, from: monday_of(self.today), flag: self.flag_underbooked };
+        }
+    }
+
+    /// The work week asked for: keep it, or say what's wrong.
+    pub fn confirm_work_week(&mut self, text: &str) {
+        let Mode::WorkWeek { error, from, flag, .. } = &mut self.mode else { return };
+        let (from, flag) = (*from, *flag);
+        match crate::settings::parse_work_week_from(text) {
+            Ok((week, start)) => {
+                self.mode = Mode::Normal;
+                // a start date counts from the Monday of its week
+                let from = start.map_or(from, monday_of);
+                // from then on: later changes are replaced, earlier weeks stay as they were
+                self.work_weeks.retain(|k, _| *k < from);
+                self.work_weeks.insert(from, week);
+                self.flag_underbooked = flag;
+                let weeks = self.work_weeks.clone();
+                if let Err(e) = self.save_setting(|s| {
+                    s.work_weeks = weeks;
+                    s.flag_underbooked = flag;
+                }) {
+                    self.toast(Level::Error, t!("toast.settings_not_saved", error = e));
+                    return;
+                }
+                let hours = crate::hours::fmt_hm(week.iter().sum());
+                self.toast(Level::Info, t!("toast.work_week", hours = hours, date = crate::i18n::date(from, "%-d %B")));
+            }
+            Err(e) => *error = Some(e),
+        }
     }
 
     /// The hours asked for: log the entry with them, or say what's wrong.
@@ -556,6 +743,7 @@ impl App {
                 self.stats = Stats::from_history(&history);
                 // history covers the current week up to today; still load the
                 // full week (scheduled leave later this week)
+                self.fill_weeks(&employee.id, &history);
                 self.employee = Some(employee);
                 self.load_week(true);
                 self.send(Job::OpenProjects { date: self.today });
@@ -692,6 +880,23 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// The weeks wholly inside the history (and before this one) are known from it, so the days
+    /// to flag are known without visiting each week. The oldest week, which the history only
+    /// reaches into, is read in full.
+    fn fill_weeks(&mut self, employee_id: &str, history: &[Hour]) {
+        let from = self.today - Duration::days(MAX_DAYS_BACK);
+        let mut monday = monday_of(from);
+        if monday < from {
+            self.send(Job::Week { employee_id: employee_id.to_string(), monday });
+            monday += Duration::days(7);
+        }
+        while monday < monday_of(self.today) {
+            let week: Vec<Hour> = history.iter().filter(|h| h.date().is_some_and(|d| monday_of(d) == monday)).cloned().collect();
+            self.weeks.insert(monday, week);
+            monday += Duration::days(7);
         }
     }
 
@@ -1362,7 +1567,8 @@ impl App {
             self.planned_weeks.clear();
             self.planning_failed.clear();
             self.send(Job::OpenProjects { date: self.today });
-            self.weeks.retain(|k, _| *k == monday_of(self.date));
+            // the whole window again: the weeks come with the history
+            self.send(Job::Init { from: self.today - Duration::days(MAX_DAYS_BACK), to: self.today });
             self.load_week(true);
             self.toast(Level::Info, t!("toast.refreshing"));
         }
@@ -1461,6 +1667,27 @@ impl App {
                     KeyCode::Right => input.right(),
                     KeyCode::Home => input.home(),
                     KeyCode::End => input.end(),
+                    KeyCode::Char(c) if !ctrl && !alt => input.insert(c),
+                    _ => {}
+                }
+                return;
+            }
+            Mode::WorkWeek { input, flag, .. } => {
+                match key.code {
+                    // the checkbox
+                    KeyCode::Tab | KeyCode::BackTab => *flag = !*flag,
+                    KeyCode::Enter => {
+                        let text = input.text();
+                        self.confirm_work_week(&text);
+                    }
+                    KeyCode::Esc | KeyCode::F(4) => self.mode = Mode::Normal,
+                    KeyCode::Backspace => input.backspace(),
+                    KeyCode::Delete => input.delete(),
+                    KeyCode::Left => input.left(),
+                    KeyCode::Right => input.right(),
+                    KeyCode::Home => input.home(),
+                    KeyCode::End => input.end(),
+                    KeyCode::Char('u') if ctrl => input.clear(),
                     KeyCode::Char(c) if !ctrl && !alt => input.insert(c),
                     _ => {}
                 }
@@ -1581,6 +1808,9 @@ impl App {
             KeyCode::F(1) => self.mode = Mode::Help,
             KeyCode::F(2) => self.panel = !self.panel,
             KeyCode::F(3) => self.open_language(),
+            KeyCode::F(4) => self.open_work_week(),
+            KeyCode::F(5) => self.toggle_dismiss(self.date),
+            KeyCode::F(6) => self.jump_underbooked(),
             KeyCode::Char('?') if self.input.is_empty() => self.mode = Mode::Help,
             KeyCode::PageUp => self.set_date(self.date - Duration::days(1)),
             KeyCode::PageDown => self.set_date(self.date + Duration::days(1)),
@@ -1680,6 +1910,238 @@ mod tests {
             self.app.on_key(KeyEvent::from(code));
             self.pump();
         }
+    }
+
+    /// A Thursday (the Monday before it is in the week below), as "today", with the
+    /// given hours booked on each date of that week.
+    fn week_with(h: &mut Harness, booked: &[(NaiveDate, f64)]) -> NaiveDate {
+        let thursday = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        h.app.today = thursday;
+        h.app.date = thursday;
+        let hours = booked.iter().map(|(d, hours)| Hour { id: d.to_string(), hours: *hours, start_date: format!("{d} 00:00:00"), ..Default::default() }).collect();
+        // only this week is known (the harness loaded the real weeks around today)
+        h.app.weeks.clear();
+        h.app.weeks.insert(monday_of(thursday), hours);
+        thursday
+    }
+
+    #[test]
+    fn day_states_follow_the_work_week() {
+        let mut h = Harness::new();
+        let d = |n| NaiveDate::from_ymd_opt(2026, 11, n).unwrap();
+        // Mon 23 full, Tue 24 short, Wed 25 nothing, Thu 26 (today) short, Fri 27 to come
+        week_with(&mut h, &[(d(23), 8.0), (d(24), 6.0), (d(26), 3.0)]);
+        assert_eq!(h.app.week_target(), 40.0, "8 hours a day unless set otherwise");
+        assert_eq!(h.app.day_state(d(23)), DayState::Done);
+        assert_eq!(h.app.day_state(d(24)), DayState::Missed, "past and short: red");
+        assert_eq!(h.app.day_state(d(25)), DayState::Missed, "nothing booked is short too");
+        assert_eq!(h.app.day_state(d(26)), DayState::Due, "today and short: orange");
+        assert_eq!(h.app.day_state(d(27)), DayState::Open, "a day to come says nothing");
+        assert_eq!(h.app.day_state(d(21)), DayState::Inactive, "weekends have no target");
+        // too far back to still be fixed: not flagged (Mon 19 Oct is 60 days before Wed 18 Dec)
+        let old = NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
+        h.app.weeks.insert(monday_of(old), vec![]);
+        h.app.today = old + Duration::days(FLAG_DAYS_BACK);
+        assert_eq!(h.app.day_state(old), DayState::Missed, "the last day flagged");
+        h.app.today += Duration::days(1);
+        assert_eq!(h.app.day_state(old), DayState::Open, "one day further: not flagged");
+        h.app.today = d(26);
+        // a week that hasn't loaded must not turn red
+        assert_eq!(h.app.day_state(d(16)), DayState::Open);
+        // a day off in the work week is inactive, and a part-time day is met sooner
+        h.app.work_weeks = BTreeMap::from([(d(2), [8.0, 6.0, 0.0, 8.0, 0.0])]);
+        assert_eq!(h.app.week_target(), 22.0);
+        assert_eq!(h.app.day_state(d(24)), DayState::Done);
+        assert_eq!(h.app.day_state(d(25)), DayState::Inactive);
+        assert_eq!(h.app.day_target(d(27)), 0.0);
+    }
+
+    #[test]
+    fn a_past_day_can_be_dismissed_and_flagged_again() {
+        let mut h = Harness::new();
+        let d = |n| NaiveDate::from_ymd_opt(2026, 11, n).unwrap();
+        week_with(&mut h, &[(d(23), 8.0), (d(26), 3.0)]);
+        h.app.date = d(24);
+        h.key(KeyCode::F(5));
+        assert_eq!(h.app.day_state(d(24)), DayState::Dismissed);
+        h.key(KeyCode::F(5));
+        assert_eq!(h.app.day_state(d(24)), DayState::Missed);
+        // only an underbooked past day: not a full one, today, or a weekend
+        for day in [d(23), d(26), d(21)] {
+            h.app.date = day;
+            h.key(KeyCode::F(5));
+            assert!(h.app.dismissed.is_empty(), "{day}");
+        }
+    }
+
+    #[test]
+    fn work_week_is_asked_in_a_popup() {
+        let mut h = Harness::new();
+        h.key(KeyCode::F(4));
+        let Mode::WorkWeek { input, .. } = &h.app.mode else { panic!("{:?}", h.app.mode) };
+        assert_eq!(input.text(), "8 8 8 8 8", "starts as the current week");
+        ctrl(&mut h, 'u');
+        h.typ("8 8 8");
+        h.key(KeyCode::Enter);
+        assert!(matches!(&h.app.mode, Mode::WorkWeek { error: Some(_), .. }), "three numbers isn't a week");
+        ctrl(&mut h, 'u');
+        h.typ("8 8 8 8 0");
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.app.work_week_on(h.app.date), [8.0, 8.0, 8.0, 8.0, 0.0]);
+        assert_eq!(h.app.week_target(), 32.0);
+        // esc leaves it as it was
+        h.key(KeyCode::F(4));
+        h.key(KeyCode::Esc);
+        assert_eq!(h.app.work_week_on(h.app.date), [8.0, 8.0, 8.0, 8.0, 0.0]);
+    }
+
+    #[test]
+    fn a_new_work_week_starts_this_week_unless_a_date_is_typed() {
+        let mut h = Harness::new();
+        let d = |m, n| NaiveDate::from_ymd_opt(2026, m, n).unwrap();
+        week_with(&mut h, &[]); // today: Thu 26 Nov
+        let set = |h: &mut Harness, text: &str| {
+            h.key(KeyCode::F(4));
+            ctrl(h, 'u');
+            h.typ(text);
+            h.key(KeyCode::Enter);
+        };
+        // looking at another week doesn't change where it starts: the week of today
+        h.app.date = d(11, 10);
+        set(&mut h, "8 8 8 8 0");
+        assert_eq!(h.app.work_weeks.keys().copied().collect::<Vec<_>>(), [d(11, 23)]);
+        assert_eq!(h.app.day_target(d(11, 27)), 0.0);
+        assert_eq!(h.app.day_target(d(11, 6)), 8.0, "the weeks before it keep the default");
+        // the popup starts as the week in force now
+        h.key(KeyCode::F(4));
+        assert!(matches!(&h.app.mode, Mode::WorkWeek { input, from, .. } if input.text() == "8 8 8 8 0" && *from == d(11, 23)));
+        h.key(KeyCode::Esc);
+        // a start date (any day of the week counts from its Monday) leaves the weeks before it alone
+        set(&mut h, "6 6 6 6 6 9-12-2026");
+        assert_eq!(h.app.work_weeks.keys().copied().collect::<Vec<_>>(), [d(11, 23), d(12, 7)]);
+        assert_eq!(h.app.day_target(d(12, 9)), 6.0);
+        assert_eq!(h.app.day_target(d(12, 4)), 0.0, "the weeks before are as they were");
+        // a date in the past replaces what came after it
+        set(&mut h, "8 8 8 8 8 2026-11-02");
+        assert_eq!(h.app.work_weeks.keys().copied().collect::<Vec<_>>(), [d(11, 2)]);
+        assert_eq!(h.app.day_target(d(12, 9)), 8.0);
+        // a bad date is an error and changes nothing
+        set(&mut h, "8 8 8 8 0 soon-ish");
+        assert!(matches!(&h.app.mode, Mode::WorkWeek { error: Some(_), .. }));
+        assert_eq!(h.app.work_weeks.len(), 1);
+    }
+
+    #[test]
+    fn a_full_day_off_is_done_and_overbooking_is_marked() {
+        let mut h = Harness::new();
+        let d = |n| NaiveDate::from_ymd_opt(2026, 11, n).unwrap();
+        week_with(&mut h, &[(d(23), 10.0), (d(24), 8.0), (d(25), 8.0), (d(26), 4.0)]);
+        // Tue: all leave; Wed: half leave, half work; Thu (today): leave and work
+        let week = h.app.weeks.get_mut(&monday_of(d(23))).unwrap();
+        week[1].leave_id = Some("leave:1".into());
+        week[2].leave_id = Some("leave:2".into());
+        week[2].hours = 4.0;
+        let mut work = week[2].clone();
+        work.leave_id = None;
+        work.id = "w".into();
+        week.push(work);
+        assert_eq!(h.app.day_state(d(23)), DayState::Over, "10 of 8 hours");
+        assert_eq!(h.app.day_state(d(24)), DayState::Done, "a full day of leave is a complete day");
+        assert_eq!(h.app.day_state(d(25)), DayState::Done, "leave and work together make the day");
+        assert_eq!(h.app.day_state(d(26)), DayState::Due);
+    }
+
+    #[test]
+    fn the_weeks_of_the_history_are_known_up_front() {
+        let h = Harness::new();
+        let monday = monday_of(h.app.today);
+        for n in 1..=8 {
+            assert!(h.app.weeks.contains_key(&(monday - Duration::days(7 * n))), "{n} weeks back");
+        }
+        // the oldest week, only partly inside the history, is read in full
+        assert!(h.app.weeks.contains_key(&monday_of(h.app.today - Duration::days(MAX_DAYS_BACK))));
+        assert!(!h.app.weeks.contains_key(&(monday - Duration::days(7 * 10))));
+    }
+
+    #[test]
+    fn refresh_reads_the_whole_window_again() {
+        let mut h = Harness::new();
+        let monday = monday_of(h.app.today) - Duration::days(14);
+        let fresh = h.app.weeks[&monday].clone();
+        // a week changed elsewhere (or never right): refresh puts the real one back
+        h.app.weeks.insert(monday, vec![Hour { id: "stale".into(), hours: 1.0, ..Default::default() }]);
+        ctrl(&mut h, 'r');
+        assert_eq!(h.app.weeks[&monday], fresh);
+    }
+
+    #[test]
+    fn old_dismissals_are_dropped() {
+        let mut h = Harness::new();
+        let (old, recent) = (h.app.today - Duration::days(FLAG_DAYS_BACK + 1), h.app.today - Duration::days(3));
+        h.app.use_settings(crate::settings::Settings { dismissed: BTreeSet::from([old, recent]), ..Default::default() });
+        assert_eq!(h.app.dismissed, BTreeSet::from([recent]));
+    }
+
+    #[test]
+    fn flagging_is_a_checkbox_in_the_work_week_popup() {
+        let mut h = Harness::new();
+        let d = |n| NaiveDate::from_ymd_opt(2026, 11, n).unwrap();
+        week_with(&mut h, &[(d(23), 8.0), (d(24), 10.0), (d(25), 2.0)]);
+        assert!(h.app.flag_underbooked, "on unless turned off");
+        assert_eq!((h.app.day_state(d(25)), h.app.day_state(d(26))), (DayState::Missed, DayState::Due));
+        // Tab ticks it off, Enter saves
+        h.key(KeyCode::F(4));
+        assert!(matches!(&h.app.mode, Mode::WorkWeek { flag: true, .. }));
+        h.key(KeyCode::Tab);
+        assert!(matches!(&h.app.mode, Mode::WorkWeek { flag: false, .. }));
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal) && !h.app.flag_underbooked);
+        // nothing is flagged, no count, no jump; the other states stay
+        assert_eq!((h.app.day_state(d(25)), h.app.day_state(d(26))), (DayState::Open, DayState::Open));
+        assert!(h.app.underbooked_days().is_empty());
+        assert_eq!(h.app.underbooked_this_week(), 0);
+        assert_eq!(h.app.day_state(d(23)), DayState::Done);
+        assert_eq!(h.app.day_state(d(24)), DayState::Over);
+        h.app.date = d(26);
+        h.key(KeyCode::F(6));
+        assert_eq!(h.app.date, d(26));
+        // the popup starts as it is now, and Esc leaves it
+        h.key(KeyCode::F(4));
+        assert!(matches!(&h.app.mode, Mode::WorkWeek { flag: false, .. }));
+        h.key(KeyCode::Tab);
+        h.key(KeyCode::Esc);
+        assert!(!h.app.flag_underbooked);
+        // and back on
+        h.key(KeyCode::F(4));
+        h.key(KeyCode::Tab);
+        h.key(KeyCode::Enter);
+        assert!(h.app.flag_underbooked);
+        assert_eq!(h.app.day_state(d(25)), DayState::Missed);
+    }
+
+    #[test]
+    fn f6_walks_through_the_underbooked_days() {
+        let mut h = Harness::new();
+        let d = |n| NaiveDate::from_ymd_opt(2026, 11, n).unwrap();
+        week_with(&mut h, &[(d(23), 8.0), (d(25), 2.0)]);
+        // the weeks before this one are loaded and empty (every weekday there is short): look at this week only
+        h.app.weeks.retain(|k, _| *k == monday_of(d(26)));
+        assert_eq!(h.app.underbooked_days(), vec![d(24), d(25)], "Tue and Wed: Mon is full, today isn't past");
+        assert_eq!(h.app.underbooked_this_week(), 2);
+        h.app.date = d(18);
+        assert_eq!(h.app.underbooked_this_week(), 0, "the flags are only for the week on show");
+        h.app.date = d(26);
+        h.key(KeyCode::F(6));
+        assert_eq!(h.app.date, d(24), "from today, round to the oldest");
+        h.key(KeyCode::F(6));
+        assert_eq!(h.app.date, d(25));
+        h.key(KeyCode::F(6));
+        assert_eq!(h.app.date, d(24), "and around again");
+        h.app.dismissed.extend([d(24), d(25)]);
+        h.key(KeyCode::F(6));
+        assert_eq!(h.app.date, d(24), "dismissed days are left out");
+        assert!(h.app.toast.as_ref().is_some_and(|t| !t.text.is_empty()));
     }
 
     #[test]

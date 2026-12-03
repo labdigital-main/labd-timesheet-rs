@@ -1,10 +1,10 @@
 //! Rendering.
 
-use crate::app::{App, Balance, DAY_TARGET, JiraTitle, Level, Mode, Picker};
+use crate::app::{App, Balance, DayState, JiraTitle, Level, Mode, Picker};
 use crate::review::{Review, Status};
 use crate::hours::fmt_hm;
 use crate::t;
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Duration};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -18,6 +18,8 @@ const ACCENT: Color = Color::Cyan;
 const OK: Color = Color::Green;
 const WARN: Color = Color::Yellow;
 const ERR: Color = Color::Red;
+/// more booked than expected: close to green, but not the same
+const OVER: Color = Color::Cyan;
 const DIM: Color = Color::DarkGray;
 const LEAVE: Color = Color::Magenta;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -114,6 +116,33 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
                 },
             ];
             f.render_widget(Paragraph::new(lines), inner);
+            let before: String = text.chars().take(input.cursor()).collect();
+            f.set_cursor_position(Position { x: inner.x + 2 + before.width() as u16, y: inner.y });
+        }
+        Mode::WorkWeek { input, error, from, flag } => {
+            let q = t!("workweek.title");
+            let r = centered(area, (q.width() as u16 + 8).clamp(50, 80), 10);
+            f.render_widget(Clear, r);
+            let title = format!(" {q} ");
+            let block = popup_block(&title, ACCENT)
+                .title_bottom(Line::from(Span::styled(format!(" {} ", t!("workweek.keys")), Style::new().fg(DIM))).centered());
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            let text = input.text();
+            let lines = vec![
+                Line::from(vec![Span::styled("❯ ", Style::new().fg(ACCENT)), Span::raw(text.clone())]),
+                match error {
+                    Some(e) => Line::from(Span::styled(format!("✗ {e}"), Style::new().fg(ERR))),
+                    None => Line::from(Span::styled(t!("workweek.hint"), Style::new().fg(DIM))),
+                },
+                Line::from(Span::styled(t!("workweek.from", date = crate::i18n::date(*from, "%-d %B")), Style::new().fg(DIM))),
+                // a checkbox, toggled with Tab
+                Line::from(vec![
+                    Span::styled(if *flag { "[x] " } else { "[ ] " }, Style::new().fg(ACCENT).bold()),
+                    Span::raw(t!("workweek.flag")),
+                ]),
+            ];
+            f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }), inner);
             let before: String = text.chars().take(input.cursor()).collect();
             f.set_cursor_position(Position { x: inner.x + 2 + before.width() as u16, y: inner.y });
         }
@@ -230,8 +259,14 @@ fn draw_panel(f: &mut Frame, app: &App, area: Rect) {
     for (label, h) in &b.leave {
         foot.push(two_cols(&fit(label, w.saturating_sub(7)), Span::styled(fmt_hm(*h), Style::new().fg(LEAVE)), w));
     }
-    let target = DAY_TARGET * 5.0;
-    let total_style = if b.booked >= target - 0.01 { Style::new().fg(OK).bold() } else { Style::new().bold() };
+    let target = app.week_target();
+    let total_style = if b.booked > target + 0.01 {
+        Style::new().fg(OVER).bold()
+    } else if b.booked >= target - 0.01 {
+        Style::new().fg(OK).bold()
+    } else {
+        Style::new().bold()
+    };
     foot.push(two_cols(&t!("panel.booked"), Span::styled(format!("{} / {}", fmt_hm(b.booked), fmt_hm(target)), total_style), w));
     let planned = match (b.planned, b.planning_failed) {
         (Some(p), _) if p > 0.0 => Span::styled(fmt_hm(p), Style::new().fg(Color::White)),
@@ -330,23 +365,24 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
 }
 
-fn day_totals(app: &App, d: NaiveDate) -> (f64, f64) {
-    let mut work = 0.0;
-    let mut leave = 0.0;
-    if let Some(w) = app.week_hours() {
-        for h in w.iter().filter(|h| h.date() == Some(d)) {
-            if h.is_leave() { leave += h.hours } else { work += h.hours }
-        }
+/// The colour of a day's hours: green when done, orange today, red for a missed day.
+fn state_color(state: DayState) -> Option<Color> {
+    match state {
+        DayState::Done => Some(OK),
+        DayState::Over => Some(OVER),
+        DayState::Due => Some(WARN),
+        DayState::Missed => Some(ERR),
+        DayState::Inactive | DayState::Dismissed | DayState::Open => None,
     }
-    (work, leave)
 }
 
-fn bar(width: usize, work: f64, leave: f64) -> Vec<Span<'static>> {
-    let scale = |h: f64| ((h / DAY_TARGET) * width as f64).round() as usize;
+fn bar(width: usize, target: f64, work: f64, leave: f64, work_color: Color) -> Vec<Span<'static>> {
+    // a day with no target (a weekend) that has hours: the bar is the hours
+    let base = if target > 0.0 { target } else { (work + leave).max(0.01) };
+    let scale = |h: f64| ((h / base) * width as f64).round() as usize;
     let w = scale(work).min(width);
     let l = scale(leave).min(width - w);
     let rest = width - w - l;
-    let work_color = if work + leave >= DAY_TARGET - 0.01 { OK } else { WARN };
     vec![
         Span::styled("━".repeat(w), Style::new().fg(work_color)),
         Span::styled("━".repeat(l), Style::new().fg(LEAVE)),
@@ -358,15 +394,21 @@ fn draw_week(f: &mut Frame, app: &App, area: Rect, tick: usize) {
     let monday = app.monday();
     let (mut week_work, mut week_leave) = (0.0, 0.0);
     for i in 0..7 {
-        let (w, l) = day_totals(app, monday + Duration::days(i));
+        let (w, l) = app.day_split(monday + Duration::days(i)).unwrap_or_default();
         week_work += w;
         week_leave += l;
     }
     let total = week_work + week_leave;
-    let mut right = vec![Span::styled(format!(" {} ", fmt_hm(total)), Style::new().bold())];
-    right.push(Span::styled(format!("/ {} ", fmt_hm(DAY_TARGET * 5.0)), Style::new().fg(DIM)));
+    let week_target = app.week_target();
+    let total_color = if total > week_target + 0.01 { OVER } else { Color::Reset };
+    let mut right = vec![Span::styled(format!(" {} ", fmt_hm(total)), Style::new().fg(total_color).bold())];
+    right.push(Span::styled(format!("/ {} ", fmt_hm(app.week_target())), Style::new().fg(DIM)));
     if app.loading_week() {
         right.insert(0, Span::styled(SPINNER[tick % SPINNER.len()], Style::new().fg(ACCENT)));
+    }
+    let missed = app.underbooked_this_week();
+    if missed > 0 {
+        right.insert(0, Span::styled(format!(" {} ·", t!("ui.underbooked", count = missed)), Style::new().fg(ERR)));
     }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -380,16 +422,17 @@ fn draw_week(f: &mut Frame, app: &App, area: Rect, tick: usize) {
     let cols = Layout::horizontal([Constraint::Ratio(1, 7); 7]).spacing(1).split(inner);
     for (i, col) in cols.iter().enumerate() {
         let d = monday + Duration::days(i as i64);
-        let (work, leave) = day_totals(app, d);
+        let (work, leave) = app.day_split(d).unwrap_or_default();
         let selected = d == app.date;
         let future = d > app.today;
-        let weekend = i >= 5;
+        let state = app.day_state(d);
+        let inactive = state == DayState::Inactive;
         let label = format!("{} {}", crate::i18n::date(d, "%a"), d.day());
         let label_style = if selected {
             Style::new().fg(Color::Black).bg(ACCENT).bold()
         } else if d == app.today {
             Style::new().fg(ACCENT).bold()
-        } else if weekend || future {
+        } else if inactive || future {
             Style::new().fg(DIM)
         } else {
             Style::new()
@@ -397,41 +440,51 @@ fn draw_week(f: &mut Frame, app: &App, area: Rect, tick: usize) {
         let width = col.width as usize;
         let label = format!("{label:^width$}");
         let total = work + leave;
+        let flag = state_color(state);
         let amount = if total > 0.0 {
-            let color = if future || (leave > 0.0 && work == 0.0) {
-                LEAVE
-            } else if total >= DAY_TARGET - 0.01 {
-                OK
-            } else {
-                WARN
-            };
+            let color = flag.unwrap_or(if future || (leave > 0.0 && work == 0.0) { LEAVE } else { DIM });
             Span::styled(format!("{:^width$}", fmt_hm(total)), Style::new().fg(color).bold())
         } else {
-            Span::styled(format!("{:^width$}", "·"), Style::new().fg(DIM))
+            Span::styled(format!("{:^width$}", "·"), Style::new().fg(flag.filter(|_| !future).unwrap_or(DIM)))
         };
-        let lines = vec![
-            Line::from(Span::styled(label, label_style)),
-            Line::from(bar(width, work, leave)),
-            Line::from(amount),
-        ];
+        // no bar for a day that isn't worked, or is still to come with nothing booked (only
+        // leave can be: that isn't underbooked, it just isn't there yet)
+        let bar_line = if (inactive || future) && total <= 0.0 {
+            Line::from(" ".repeat(width))
+        } else {
+            Line::from(bar(width, app.day_target(d), work, leave, flag.unwrap_or(if future { LEAVE } else { DIM })))
+        };
+        let lines = vec![Line::from(Span::styled(label, label_style)), bar_line, Line::from(amount)];
         f.render_widget(Paragraph::new(lines), *col);
     }
 }
 
 fn draw_entries(f: &mut Frame, app: &App, area: Rect, tick: usize) {
     let entries = app.day_entries();
-    let (work, leave) = day_totals(app, app.date);
+    let (work, leave) = app.day_split(app.date).unwrap_or_default();
     let total = work + leave;
-    let status = if total >= DAY_TARGET - 0.01 {
-        Line::from(vec![
+    let state = app.day_state(app.date);
+    let target = app.day_target(app.date);
+    let status = match state {
+        DayState::Done => Line::from(vec![
             Span::styled(" ✓ ", Style::new().fg(OK).bold()),
             Span::styled(format!("{} ", t!("ui.logged", hours = fmt_hm(total))), Style::new().fg(OK)),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(format!(" {}", t!("ui.logged", hours = fmt_hm(total))), Style::new().bold()),
-            Span::styled(format!(" · {} ", t!("ui.to_go", hours = fmt_hm(DAY_TARGET - total))), Style::new().fg(DIM)),
-        ])
+        ]),
+        DayState::Over => Line::from(Span::styled(format!(" {} ", t!("ui.logged", hours = fmt_hm(total))), Style::new().fg(OVER))),
+        DayState::Inactive => Line::from(Span::styled(format!(" {} ", t!("ui.logged", hours = fmt_hm(total))), Style::new().bold())),
+        _ => {
+            let color = state_color(state).unwrap_or(DIM);
+            let mut spans = vec![
+                Span::styled(format!(" {}", t!("ui.logged", hours = fmt_hm(total))), Style::new().bold()),
+                Span::styled(format!(" · {} ", t!("ui.to_go", hours = fmt_hm(target - total))), Style::new().fg(color)),
+            ];
+            match state {
+                DayState::Missed => spans.push(Span::styled(format!("· {} ", t!("ui.dismiss_key")), Style::new().fg(DIM))),
+                DayState::Dismissed => spans.push(Span::styled(format!("· {} ", t!("ui.dismissed_key")), Style::new().fg(DIM))),
+                _ => {}
+            }
+            Line::from(spans)
+        }
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -849,7 +902,7 @@ fn draw_picker(f: &mut Frame, p: &Picker, area: Rect) {
 }
 
 fn draw_help(f: &mut Frame, area: Rect) {
-    let r = centered(area, 70, 25);
+    let r = centered(area, 70, 26);
     f.render_widget(Clear, r);
     let k = |k: &str, d: &str| {
         Line::from(vec![
@@ -866,6 +919,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         k("tag/service …", &t!("help.service")),
         k("^P  ^O", &t!("help.planning_calendar")),
         k("F2  F3", &t!("help.panel_language")),
+        k("F4  F5  F6", &t!("help.work_week_dismiss")),
         h(&t!("help.hours")),
         k("1  1.30  1:30", "1h · 1h30 · 1h30"),
         k(".20  20  90m", &t!("help.minutes")),

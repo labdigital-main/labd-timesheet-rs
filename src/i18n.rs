@@ -16,7 +16,6 @@
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -198,29 +197,14 @@ fn system_from(env: &dyn Fn(&str) -> Option<String>, os: &dyn Fn() -> Vec<String
     tags.iter().find_map(|t| Lang::from_tag(t)).unwrap_or(Lang::En)
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Settings {
-    #[serde(default)]
-    language: Choice,
-}
-
-fn settings_path() -> PathBuf {
-    crate::oauth::Session::path_named("settings.json")
-}
-
 /// The remembered choice (System when none).
 pub fn load_choice() -> Choice {
-    std::fs::read_to_string(settings_path()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().language
+    crate::settings::load().language
 }
 
 /// Remember the choice.
 pub fn save_choice(choice: Choice) -> anyhow::Result<()> {
-    let path = settings_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(&path, serde_json::to_string_pretty(&Settings { language: choice })?)?;
-    Ok(())
+    crate::settings::update(|s| s.language = choice)
 }
 
 #[cfg(test)]

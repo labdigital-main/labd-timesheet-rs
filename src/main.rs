@@ -15,6 +15,7 @@ mod oauth;
 mod resolve;
 mod review;
 mod runtime;
+mod settings;
 mod setup;
 mod start;
 mod ui;
