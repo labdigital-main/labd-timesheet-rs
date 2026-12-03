@@ -856,6 +856,7 @@ impl Gui {
         let monday = self.app.monday();
         let total: f64 = self.app.week_hours().map(|w| w.iter().map(|h| h.hours).sum()).unwrap_or(0.0);
         ui.horizontal(|ui| {
+            self.week_arrows(ui);
             ui.heading(t!("gui.week", week = self.app.date.iso_week().week()));
             ui.label(t!("gui.week_booked", booked = fmt_hm(total), target = fmt_hm(DAY_TARGET * 5.0)));
             if self.app.loading_week() {
@@ -884,6 +885,26 @@ impl Gui {
                 }
             }
         });
+    }
+
+    /// `‹ ›` before the week number: a week back or on, the same weekday (as ⇧Page Up / Down).
+    /// Not past today, nor further back than the app goes.
+    fn week_arrows(&mut self, ui: &mut egui::Ui) {
+        let (date, today) = (self.app.date, self.app.today);
+        let oldest = today - Duration::days(crate::app::MAX_DAYS_BACK);
+        let monday = crate::app::monday_of;
+        let back = ui.add_enabled(monday(date) > monday(oldest), egui::Button::new("‹"));
+        let back = back.on_hover_text(t!("gui.previous_week"));
+        back.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, back.enabled(), t!("gui.previous_week")));
+        if back.clicked() {
+            self.app.set_date((date - Duration::days(7)).max(oldest));
+        }
+        let on = ui.add_enabled(monday(date) < monday(today), egui::Button::new("›"));
+        let on = on.on_hover_text(t!("gui.next_week"));
+        on.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on.enabled(), t!("gui.next_week")));
+        if on.clicked() {
+            self.app.set_date((date + Duration::days(7)).min(today));
+        }
     }
 
     fn day_totals(&self, d: chrono::NaiveDate) -> (f64, f64) {
@@ -1710,6 +1731,31 @@ mod tests {
         assert!(label.center().y > menu.top() && label.center().y < menu.bottom(), "on one row");
         assert!(menu.right() <= width + 0.5, "inside the window: {label:?} {menu:?} at {width}");
         menu
+    }
+
+    #[test]
+    fn week_arrows_move_a_week_and_stop_at_the_ends() {
+        let mut h = harness();
+        let today = h.state().app.today;
+        // in the current week: no way on, one way back
+        assert!(h.get_by_label("Next week").accesskit_node().is_disabled());
+        h.get_by_label("Previous week").click();
+        settle(&mut h);
+        assert_eq!(h.state().app.date, today - chrono::Duration::days(7), "the same weekday, a week earlier");
+        h.get_by_label("Next week").click();
+        settle(&mut h);
+        assert_eq!(h.state().app.date, today);
+        // as far back as the app goes: the last step lands on the oldest day, then it stops
+        for _ in 0..12 {
+            if h.get_by_label("Previous week").accesskit_node().is_disabled() {
+                break;
+            }
+            h.get_by_label("Previous week").click();
+            settle(&mut h);
+        }
+        let oldest = today - chrono::Duration::days(crate::app::MAX_DAYS_BACK);
+        assert!(h.state().app.date >= oldest);
+        assert!(h.get_by_label("Previous week").accesskit_node().is_disabled());
     }
 
     #[test]
