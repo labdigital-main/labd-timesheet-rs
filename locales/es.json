@@ -344,10 +344,11 @@
   "workweek.error_count": "indica 5 números (de lunes a viernes), o uno para toda la semana",
   "workweek.error_date": "`{value}` no es una fecha (usa 2027-01-15 o 15-1-2027)",
   "workweek.error_none": "al menos un día necesita horas",
+  "workweek.error_time": "`{value}` no es una hora (usa @8:30 o @9)",
   "workweek.error_value": "`{value}` no es un número de horas (usa 8 o 7:30, como máximo 24 al día)",
   "workweek.flag": "Marcar los días con pocas horas",
   "workweek.from": "Sin fecha de inicio: desde la semana del {date}. Los cambios posteriores se sustituyen.",
-  "workweek.hint": "p. ej. 8 8 8 8 0 o 7:30 8 8 8 6; un número para toda la semana: 36. La fecha de inicio es opcional: 8 8 8 8 0 15-1-2027",
+  "workweek.hint": "p. ej. 8 8 8 8 0 o 7:30 8 8 8 6; un número para toda la semana: 36. Opcional: una fecha de inicio (15-1-2027) y la hora a la que empieza el día (@8:30)",
   "workweek.keys": "⏎ guardar · ⇥ marcar · esc cancelar",
   "workweek.title": "Tu semana laboral (horas, de lunes a viernes)"
 }

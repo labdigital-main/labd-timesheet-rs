@@ -121,7 +121,7 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
         }
         Mode::WorkWeek { input, error, from, flag } => {
             let q = t!("workweek.title");
-            let r = centered(area, (q.width() as u16 + 8).clamp(50, 80), 10);
+            let r = centered(area, (q.width() as u16 + 8).clamp(50, 80), 11);
             f.render_widget(Clear, r);
             let title = format!(" {q} ");
             let block = popup_block(&title, ACCENT)

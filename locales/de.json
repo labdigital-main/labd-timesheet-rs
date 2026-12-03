@@ -344,10 +344,11 @@
   "workweek.error_count": "gib 5 Zahlen an (Montag bis Freitag) oder eine für die ganze Woche",
   "workweek.error_date": "`{value}` ist kein Datum (nutze 2027-01-15 oder 15-1-2027)",
   "workweek.error_none": "mindestens ein Tag braucht Stunden",
+  "workweek.error_time": "`{value}` ist keine Uhrzeit (nutze @8:30 oder @9)",
   "workweek.error_value": "`{value}` ist keine Stundenzahl (nutze 8 oder 7:30, höchstens 24 pro Tag)",
   "workweek.flag": "Zu wenig gebuchte Tage markieren",
   "workweek.from": "Ohne Startdatum: ab der Woche vom {date}. Spätere Änderungen werden ersetzt.",
-  "workweek.hint": "z. B. 8 8 8 8 0 oder 7:30 8 8 8 6; eine Zahl für die ganze Woche: 36. Ein Startdatum ist optional: 8 8 8 8 0 15-1-2027",
+  "workweek.hint": "z. B. 8 8 8 8 0 oder 7:30 8 8 8 6; eine Zahl für die ganze Woche: 36. Optional: ein Startdatum (15-1-2027) und die Uhrzeit, zu der ein Tag beginnt (@8:30)",
   "workweek.keys": "⏎ speichern · ⇥ markieren · Esc abbrechen",
   "workweek.title": "Deine Arbeitswoche (Stunden, Montag bis Freitag)"
 }

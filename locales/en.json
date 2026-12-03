@@ -344,10 +344,11 @@
   "workweek.error_count": "give 5 numbers (Monday to Friday), or one for the whole week",
   "workweek.error_date": "`{value}` isn't a date (use 2027-01-15 or 15-1-2027)",
   "workweek.error_none": "at least one day needs hours",
+  "workweek.error_time": "`{value}` isn't a time (use @8:30 or @9)",
   "workweek.error_value": "`{value}` isn't a number of hours (use 8 or 7:30, at most 24 a day)",
   "workweek.flag": "Flag underbooked days",
   "workweek.from": "Without a start date: from the week of {date}. Later changes are replaced.",
-  "workweek.hint": "e.g. 8 8 8 8 0 or 7:30 8 8 8 6; one number for the whole week: 36. A start date is optional: 8 8 8 8 0 15-1-2027",
+  "workweek.hint": "e.g. 8 8 8 8 0 or 7:30 8 8 8 6; one number for the whole week: 36. Optional: a start date (15-1-2027) and the time a day starts (@8:30)",
   "workweek.keys": "⏎ save · ⇥ flag days · esc cancel",
   "workweek.title": "Your work week (hours, Monday to Friday)"
 }

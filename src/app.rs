@@ -15,7 +15,7 @@ use crate::resolve::{ProjectLookup, service_open};
 use crate::settings::WorkWeek;
 use crate::t;
 use crate::worker::{Event, Job, JobKind};
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
@@ -382,6 +382,10 @@ pub struct App {
     pub work_weeks: BTreeMap<NaiveDate, WorkWeek>,
     /// whether days under their target are flagged: orange today, red when past (F4)
     pub flag_underbooked: bool,
+    /// the time a working day starts (F4): entries are booked from there, one after the other
+    pub day_start: NaiveTime,
+    /// where the entries just posted on a day end, until the day's hours are read again
+    recent_end: HashMap<NaiveDate, NaiveTime>,
     /// past days allowed to stay underbooked (F5)
     pub dismissed: BTreeSet<NaiveDate>,
     pub quit: bool,
@@ -450,6 +454,8 @@ impl App {
             language: crate::i18n::Choice::System,
             work_weeks: BTreeMap::new(),
             flag_underbooked,
+            day_start: crate::settings::default_day_start(),
+            recent_end: HashMap::new(),
             dismissed: BTreeSet::new(),
             quit: false,
         };
@@ -475,6 +481,7 @@ impl App {
     /// Take the saved work week and dismissals (not the language: that has its own path).
     pub fn use_settings(&mut self, s: crate::settings::Settings) {
         self.work_weeks = s.work_weeks;
+        self.day_start = s.day_start;
         // a dismissal older than the flag window can't matter any more
         let oldest = self.today - Duration::days(FLAG_DAYS_BACK);
         self.dismissed = s.dismissed.into_iter().filter(|d| *d >= oldest).collect();
@@ -589,7 +596,11 @@ impl App {
     pub fn open_work_week(&mut self) {
         if self.draft.is_none() && matches!(self.mode, Mode::Normal) {
             let mut input = LineInput::default();
-            input.set(&crate::settings::format_work_week(&self.work_week_on(self.today)));
+            input.set(&format!(
+                "{} @{}",
+                crate::settings::format_work_week(&self.work_week_on(self.today)),
+                crate::settings::format_time(self.day_start)
+            ));
             self.mode = Mode::WorkWeek { input, error: None, from: monday_of(self.today), flag: self.flag_underbooked };
         }
     }
@@ -599,8 +610,10 @@ impl App {
         let Mode::WorkWeek { error, from, flag, .. } = &mut self.mode else { return };
         let (from, flag) = (*from, *flag);
         match crate::settings::parse_work_week_from(text) {
-            Ok((week, start)) => {
+            Ok(crate::settings::WorkWeekLine { week, start, day_start }) => {
                 self.mode = Mode::Normal;
+                let day_start = day_start.unwrap_or(self.day_start);
+                self.day_start = day_start;
                 // a start date counts from the Monday of its week
                 let from = start.map_or(from, monday_of);
                 // from then on: later changes are replaced, earlier weeks stay as they were
@@ -615,7 +628,10 @@ impl App {
                 } else {
                     self.cfg.set_flag_underbooked(flag).map_err(|e| format!("{e:#}"))
                 };
-                if let Err(e) = saved.and_then(|()| self.save_setting(|s| s.work_weeks = weeks)) {
+                if let Err(e) = saved.and_then(|()| self.save_setting(|s| {
+                    s.work_weeks = weeks;
+                    s.day_start = day_start;
+                })) {
                     self.toast(Level::Error, t!("toast.settings_not_saved", error = e));
                     return;
                 }
@@ -756,6 +772,8 @@ impl App {
             Event::Week { monday, hours } => {
                 self.inflight.remove(&format!("week:{monday}"));
                 self.weeks.insert(monday, hours);
+                // the week's entries are known again, with their real end times
+                self.recent_end.retain(|d, _| monday_of(*d) != monday);
                 self.clamp_selection();
                 self.try_open_review();
             }
@@ -1380,22 +1398,47 @@ impl App {
                     None => {}
                 }
             }
+            let start = self.next_start(d.date, d.hours, d.replace.as_deref());
             let body = hours_payload(
                 &emp.id,
                 &project.id,
                 &service.id,
                 &ht.hourstype.id,
                 &make_note(d.ticket.as_deref().unwrap_or(&d.tag), &summary),
-                d.date,
+                start,
                 d.hours,
             );
             if self.inflight.contains("post") {
                 return;
             }
             self.busy = Some(t!("busy.logging", hours = fmt_hm(d.hours), tag = d.ticket.as_deref().unwrap_or(&d.tag)));
+            // the next entry on this day starts where this one ends, even before the day is read again
+            self.recent_end.insert(d.date, start.time() + Duration::minutes((d.hours * 60.0).round() as i64));
             self.send(Job::Post { body, replace: d.replace.clone() });
             return;
         }
+    }
+
+    /// When an entry of `hours` on `date` starts: where the day's last entry ends, or the time
+    /// a day starts if that is later. An entry being replaced doesn't count. It always fits in
+    /// the day: a day that is full is booked from midnight back.
+    pub fn next_start(&self, date: NaiveDate, hours: f64, replacing: Option<&str>) -> NaiveDateTime {
+        let mut start = self.day_start;
+        for h in self.day_entries_on(date).into_iter().filter(|h| !h.is_leave() && Some(h.id.as_str()) != replacing) {
+            if let Some(end) = h.end() {
+                // an entry that runs past midnight fills the day
+                let end = if end.date() > date { NaiveTime::from_hms_opt(23, 59, 59).unwrap_or_default() } else { end.time() };
+                start = start.max(end);
+            }
+        }
+        if let Some(end) = self.recent_end.get(&date) {
+            start = start.max(*end);
+        }
+        let minutes = (hours * 60.0).round() as i64;
+        let from_midnight = |t: NaiveTime| (t - NaiveTime::MIN).num_minutes();
+        let latest = (24 * 60 - minutes).max(0);
+        let start = NaiveTime::MIN + Duration::minutes(from_midnight(start).min(latest));
+        date.and_time(start)
     }
 
     fn open_picker(&mut self, p: Picker) {
@@ -1985,7 +2028,7 @@ mod tests {
         let mut h = Harness::new();
         h.key(KeyCode::F(4));
         let Mode::WorkWeek { input, .. } = &h.app.mode else { panic!("{:?}", h.app.mode) };
-        assert_eq!(input.text(), "8 8 8 8 8", "starts as the current week");
+        assert_eq!(input.text(), "8 8 8 8 8 @8:30", "starts as the current week, with the time a day starts");
         ctrl(&mut h, 'u');
         h.typ("8 8 8");
         h.key(KeyCode::Enter);
@@ -2021,7 +2064,7 @@ mod tests {
         assert_eq!(h.app.day_target(d(11, 6)), 8.0, "the weeks before it keep the default");
         // the popup starts as the week in force now
         h.key(KeyCode::F(4));
-        assert!(matches!(&h.app.mode, Mode::WorkWeek { input, from, .. } if input.text() == "8 8 8 8 0" && *from == d(11, 23)));
+        assert!(matches!(&h.app.mode, Mode::WorkWeek { input, from, .. } if input.text() == "8 8 8 8 0 @8:30" && *from == d(11, 23)));
         h.key(KeyCode::Esc);
         // a start date (any day of the week counts from its Monday) leaves the weeks before it alone
         set(&mut h, "6 6 6 6 6 9-12-2026");
@@ -2125,6 +2168,76 @@ mod tests {
         h.key(KeyCode::Enter);
         assert!(h.app.flag_underbooked);
         assert_eq!(h.app.day_state(d(25)), DayState::Missed);
+    }
+
+    #[test]
+    fn entries_are_booked_from_the_day_start_one_after_the_other() {
+        let mut h = Harness::new();
+        let day = today().format("%Y-%m-%d").to_string();
+        // the demo's entry of today (2:00, booked without a time) is over long before the day starts
+        h.typ("tech 1");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[0]["start_date"], format!("{day} 08:30:00").as_str());
+        h.typ("tech 1.30");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[1]["start_date"], format!("{day} 09:30:00").as_str(), "where the first ended");
+        h.typ("rensa 2");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[2]["start_date"], format!("{day} 11:00:00").as_str());
+        // the time a day starts is a setting, in the work week popup
+        h.key(KeyCode::F(4));
+        ctrl(&mut h, 'u');
+        h.typ("8 8 8 8 8 @9:15");
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.mode, Mode::Normal));
+        assert_eq!(h.app.day_start, NaiveTime::from_hms_opt(9, 15, 0).unwrap());
+        h.key(KeyCode::PageUp); // a day with nothing after 2:00 yet
+        h.typ("tech 1");
+        h.key(KeyCode::Enter);
+        let day = (today() - Duration::days(1)).format("%Y-%m-%d").to_string();
+        assert!(h.backend.posted[3]["start_date"].as_str().unwrap().starts_with(&day));
+        // the popup shows the time as it is now, and a bad one is an error
+        h.key(KeyCode::F(4));
+        assert!(matches!(&h.app.mode, Mode::WorkWeek { input, .. } if input.text() == "8 8 8 8 8 @9:15"));
+        ctrl(&mut h, 'u');
+        h.typ("8 8 8 8 8 @25");
+        h.key(KeyCode::Enter);
+        assert!(matches!(&h.app.mode, Mode::WorkWeek { error: Some(_), .. }));
+        assert_eq!(h.app.day_start, NaiveTime::from_hms_opt(9, 15, 0).unwrap());
+    }
+
+    #[test]
+    fn the_next_start_follows_the_day_but_always_fits_in_it() {
+        let mut h = Harness::new();
+        let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let entry = |id: &str, end: &str| Hour { id: id.into(), hours: 1.0, start_date: format!("{d} 00:00:00"), end_date: format!("{d} {end}"), ..Default::default() };
+        let at = |t: &str| d.and_hms_opt(t[..2].parse().unwrap(), t[3..5].parse().unwrap(), 0).unwrap();
+        week_with(&mut h, &[]);
+        let monday = monday_of(d);
+        // nothing booked, or only early entries: the day start
+        assert_eq!(h.app.next_start(d, 1.0, None), at("08:30"));
+        h.app.weeks.insert(monday, vec![entry("a", "05:30:00")]);
+        assert_eq!(h.app.next_start(d, 1.0, None), at("08:30"));
+        // after the last entry; an entry being replaced doesn't count
+        h.app.weeks.insert(monday, vec![entry("a", "10:00:00"), entry("b", "11:15:00")]);
+        assert_eq!(h.app.next_start(d, 1.0, None), at("11:15"));
+        assert_eq!(h.app.next_start(d, 1.0, Some("b")), at("10:00"));
+        // leave doesn't take up the day
+        let mut leave = entry("l", "17:00:00");
+        leave.leave_id = Some("leave:1".into());
+        h.app.weeks.insert(monday, vec![leave]);
+        assert_eq!(h.app.next_start(d, 1.0, None), at("08:30"));
+        // a day that is nearly full: back so that it ends at midnight, never into the next day
+        h.app.weeks.insert(monday, vec![entry("a", "23:30:00")]);
+        assert_eq!(h.app.next_start(d, 2.0, None), at("22:00"));
+        let mut past_midnight = entry("a", "00:30:00");
+        past_midnight.end_date = format!("{} 00:30:00", d + Duration::days(1));
+        h.app.weeks.insert(monday, vec![past_midnight]);
+        assert_eq!(h.app.next_start(d, 1.5, None), at("22:30"));
+        // a later day start
+        h.app.weeks.insert(monday, vec![]);
+        h.app.day_start = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+        assert_eq!(h.app.next_start(d, 1.0, None), at("09:00"));
     }
 
     #[test]
@@ -2501,7 +2614,7 @@ mod tests {
         h.typ("tech 1");
         h.key(KeyCode::Enter);
         let d = (today() - Duration::days(2)).format("%Y-%m-%d").to_string();
-        assert_eq!(h.backend.posted[0]["start_date"], d.as_str());
+        assert_eq!(h.backend.posted[0]["start_date"], format!("{d} 08:30:00").as_str());
     }
 
     #[test]

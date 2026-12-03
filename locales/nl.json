@@ -344,10 +344,11 @@
   "workweek.error_count": "geef 5 getallen (maandag tot vrijdag), of één voor de hele week",
   "workweek.error_date": "`{value}` is geen datum (gebruik 2027-01-15 of 15-1-2027)",
   "workweek.error_none": "minstens één dag moet uren hebben",
+  "workweek.error_time": "`{value}` is geen tijd (gebruik @8:30 of @9)",
   "workweek.error_value": "`{value}` is geen aantal uren (gebruik 8 of 7:30, hooguit 24 per dag)",
   "workweek.flag": "Dagen met te weinig uren markeren",
   "workweek.from": "Zonder startdatum: vanaf de week van {date}. Latere wijzigingen worden vervangen.",
-  "workweek.hint": "bijv. 8 8 8 8 0 of 7:30 8 8 8 6; één getal voor de hele week: 36. Een startdatum is optioneel: 8 8 8 8 0 15-1-2027",
+  "workweek.hint": "bijv. 8 8 8 8 0 of 7:30 8 8 8 6; één getal voor de hele week: 36. Optioneel: een startdatum (15-1-2027) en de tijd waarop een dag begint (@8:30)",
   "workweek.keys": "⏎ opslaan · ⇥ markeren · esc annuleren",
   "workweek.title": "Je werkweek (uren, maandag tot vrijdag)"
 }
