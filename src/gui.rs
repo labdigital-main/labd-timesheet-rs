@@ -1592,7 +1592,7 @@ mod tests {
     use crate::cache::Cache;
     use crate::config::Config;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     fn harness() -> Harness<'static, Gui> {
         let mut b = FakeBackend::demo();
