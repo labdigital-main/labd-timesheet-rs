@@ -910,12 +910,8 @@ impl App {
             }
             Some(Ok(h)) => h,
         };
-        // a ticket doesn't reuse its prefix's note (that was about another ticket)
-        let summary = if p.summary.is_empty() && p.ticket.is_none() {
-            self.cache.tags.get(&p.tag).map(|m| m.summary.clone()).unwrap_or_default()
-        } else {
-            p.summary.clone()
-        };
+        // the note is what was typed: none typed, none booked
+        let summary = p.summary.clone();
         let mut draft = Draft {
             tag: p.tag.clone(),
             hours,
@@ -1714,6 +1710,19 @@ mod tests {
         assert_eq!(body["note"], "[RENSA] api design");
         assert!(h.app.input.is_empty());
         assert_eq!(h.app.cache.tags["RENSA"].summary, "api design");
+    }
+
+    #[test]
+    fn no_note_typed_means_no_note_booked() {
+        let mut h = Harness::new();
+        h.typ("rensa 1.30 api design");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted[0]["note"], "[RENSA] api design");
+        // the next entry for the tag, without a note: not the last one again
+        h.typ("rensa 1");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.backend.posted.len(), 2);
+        assert_eq!(h.backend.posted[1]["note"], "[RENSA]");
     }
 
     #[test]
