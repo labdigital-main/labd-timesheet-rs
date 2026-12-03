@@ -15,7 +15,7 @@ pub const DAY_TARGET: f64 = 8.0;
 /// Hours expected on Monday to Friday (Saturday and Sunday: none).
 pub type WorkWeek = [f64; 5];
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub language: Choice,
