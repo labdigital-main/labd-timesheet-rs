@@ -259,12 +259,28 @@ impl App {
             .collect()
     }
 
+    /// Whether a meeting is booked: the memory says so *and* Simplicate has an entry for it on
+    /// that day (a note with the meeting's subject). The memory is only a local file: it can say
+    /// "booked" for a booking that was never made, or has been removed since, and a meeting
+    /// must not stay hidden for that. While the day's hours aren't loaded, the memory is believed.
+    fn meeting_booked(&self, e: &CalEvent, date: NaiveDate) -> bool {
+        if !self.cal_memory.booked(e) {
+            return false;
+        }
+        let Some(week) = self.weeks.get(&crate::app::monday_of(date)) else { return true };
+        let subject = e.subject.trim().to_lowercase();
+        week.iter().filter(|h| h.date() == Some(date) && !h.is_leave()).any(|h| {
+            let note = h.tag_and_summary().map_or_else(|| h.note.clone(), |(_, summary)| summary).to_lowercase();
+            !subject.is_empty() && note.contains(&subject)
+        })
+    }
+
     fn meeting_suggestions(&self, date: NaiveDate) -> (Vec<Suggestion>, usize) {
         let known = self.known_tags();
         let mut out = Vec::new();
         let mut already = 0;
         for e in self.meetings.get(&date).into_iter().flatten().filter(|e| e.bookable()) {
-            if self.cal_memory.booked(e) {
+            if self.meeting_booked(e, date) {
                 already += 1;
                 continue;
             }

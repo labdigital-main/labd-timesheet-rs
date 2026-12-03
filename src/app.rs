@@ -2383,6 +2383,28 @@ mod tests {
     }
 
     #[test]
+    fn a_meeting_counts_as_booked_only_while_simplicate_has_its_entry() {
+        let mut h = Harness::new();
+        h.app.cal_enabled = true;
+        ctrl(&mut h, 'o');
+        h.key(KeyCode::Enter); // Acme standup, booked
+        h.key(KeyCode::Char('q'));
+        assert!(h.app.review.is_none());
+        assert_eq!(h.app.cal_memory.done.len(), 1);
+        let standup = |h: &Harness| review(h).items.iter().find(|i| i.label.contains("Acme standup")).map(|i| i.status);
+        // booked, and the entry is there: not offered again
+        ctrl(&mut h, 'o');
+        assert_eq!(standup(&h), None);
+        h.key(KeyCode::Char('q'));
+        // the entry is gone from Simplicate (never made, or removed): the local memory
+        // doesn't hide the meeting any more
+        h.backend.hours.retain(|x| !x.note.contains("Acme standup"));
+        ctrl(&mut h, 'r');
+        ctrl(&mut h, 'o');
+        assert_eq!(standup(&h), Some(crate::review::Status::Open));
+    }
+
+    #[test]
     fn declining_a_recurring_meeting_can_skip_the_series() {
         let mut h = Harness::new();
         h.app.cal_enabled = true;
