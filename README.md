@@ -350,19 +350,31 @@ login Simplicate's MCP server uses; its tokens also work for API v2.
 
 ## Releasing
 
-Releases use [changesets](https://github.com/changesets/changesets):
+Nothing is released automatically: merging a pull request only merges it. Releases are made by hand
+with the **Release** workflow, and version numbers come from
+[changesets](https://github.com/changesets/changesets).
 
-1. In a PR, describe user-facing changes with `npx changeset` (choose patch/minor/major). This adds a
-   file under `.changeset/`.
-2. After it's merged to `main`, the Release workflow opens or updates a **chore: release** PR. That PR
-   bumps the version in `package.json`, `Cargo.toml` and `Cargo.lock` and updates `CHANGELOG.md`.
-3. Merging that PR builds the four static binaries, creates tag `vX.Y.Z` and publishes a GitHub release
-   with `.tar.gz` archives, `.sha256` checksums and the changelog as notes.
+1. **In each PR with a user-facing change:** describe it with `npx changeset`, choosing patch, minor
+   or major. This adds a file under `.changeset/`.
+2. **To release:** go to *Actions → Release → Run workflow*, on `main`. One run does everything:
+   - **Version:** applies the pending changesets in a **chore: release vX.Y.Z** PR. That bumps the
+     version in `package.json`, `Cargo.toml` and `Cargo.lock` and updates `CHANGELOG.md`.
+     **Approve that PR** (the run links it): `main` wants a person to approve changes that no
+     person made. The run then merges it through the merge queue.
+   - **Build:** the four binaries (Linux x86_64 and arm64, macOS Apple silicon and Intel), each
+     checked and archived.
+   - **Installer:** `Lazy-X.Y.Z.pkg`, checked by installing it.
+   - **Publish:** tag `vX.Y.Z` on the merged commit, and a GitHub release with every archive, the
+     installer, their `.sha256` checksums, and the `CHANGELOG.md` section as notes.
 
-A release is only made when no changesets are pending and tag `v<Cargo.toml version>` doesn't exist
-yet, so re-running the workflow is safe.
+The run waits up to an hour for the approval. With no pending changesets, the workflow releases
+`main` as it is if its version hasn't been released yet, and otherwise fails with "already
+released". So a run that failed, or whose release PR was merged by hand, can simply be run again.
 
-Repository settings this needs: *Settings → Actions → General → Workflow permissions* must allow
-"Read and write permissions" and "Allow GitHub Actions to create and approve pull requests". PRs
-created with the default `GITHUB_TOKEN` don't trigger the CI workflow. To get checks on the release PR,
-close and reopen it, or give the action a PAT or GitHub App token.
+**What this needs:**
+- **Workflow permissions:** *Settings → Actions → General → Workflow permissions* must allow "Read
+  and write permissions" and "Allow GitHub Actions to create and approve pull requests".
+- **No checks on the release PR:** a PR the workflow opens with the default `GITHUB_TOKEN` doesn't
+  start other workflows, so CI doesn't run on it. That's fine while the merge queue requires no
+  checks. If CI becomes a required check, give the Release workflow a GitHub App or personal token
+  instead, or its PR will wait in the queue.

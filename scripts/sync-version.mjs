@@ -1,5 +1,5 @@
 // Copy the version that `changeset version` wrote to package.json into
-// Cargo.toml and Cargo.lock, so the Version Packages PR carries all three.
+// Cargo.toml and Cargo.lock, so the release PR carries all three.
 import { readFileSync, writeFileSync } from "node:fs";
 
 const { name, version } = JSON.parse(readFileSync("package.json", "utf8"));

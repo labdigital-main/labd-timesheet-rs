@@ -1,19 +1,13 @@
-# On every push to main:
-#  1. changesets/action opens (or updates) a "Version Packages" PR while there
-#     are pending changesets in .changeset/.
-#  2. Once that PR is merged (no pending changesets) and tag v<version> does not
-#     exist yet, static release binaries are built and a GitHub release
-#     v<version> is created with them. Re-runs are harmless: an existing tag
-#     means nothing to do.
+# Releases, started by hand only (Actions → Release → Run workflow, on main):
+# version (scripts/release-prepare.sh), build, the macOS installer, and publish.
+# See "Releasing" in the README.
 name: Release
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 permissions: {}
@@ -21,71 +15,44 @@ permissions: {}
 # exact tool versions (actions themselves are pinned by commit SHA)
 env:
   RUST_VERSION: 1.95.0
+  NODE_VERSION: 26.13.1
   ZIG_VERSION: 0.14.1
   CARGO_ZIGBUILD_VERSION: 0.24.1
 
 jobs:
-  changesets:
-    name: Version PR
+  prepare:
+    name: Version
     permissions:
       contents: write
       pull-requests: write
     runs-on: ubuntu-24.04
     outputs:
-      pending: ${{ steps.changesets.outputs.has-changesets }}
+      version: ${{ steps.prepare.outputs.version }}
+      sha: ${{ steps.prepare.outputs.sha }}
     steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run the Release workflow on main (it was started on $GITHUB_REF)."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # main's tip, also when re-running (github.sha stays at the first run's)
+          ref: main
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 26.13.1
-          cache: npm
+          node-version: ${{ env.NODE_VERSION }}
       - run: npm ci
-      - name: Create or update the Version Packages PR
-        id: changesets
-        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
-        with:
-          # bumps package.json, Cargo.toml, Cargo.lock and CHANGELOG.md
-          version-script: npm run version
-          commit-message: "chore: release"
-          pr-title: "chore: release"
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          # this workflow tags and releases itself after the build
-          create-github-releases: false
-          push-git-tags: false
-
-  check:
-    name: Release needed?
-    needs: changesets
-    if: needs.changesets.outputs.pending == 'false'
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    outputs:
-      release: ${{ steps.check.outputs.release }}
-      version: ${{ steps.check.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: check
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
-            echo "v$version already released"
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "releasing v$version"
-            echo "release=true" >> "$GITHUB_OUTPUT"
-          fi
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/release-prepare.sh
 
   build:
     name: Build ${{ matrix.target }}
-    needs: check
-    if: needs.check.outputs.release == 'true'
+    needs: prepare
     strategy:
       fail-fast: true
       matrix:
@@ -112,11 +79,12 @@ jobs:
       contents: read
     runs-on: ${{ matrix.os }}
     env:
-      VERSION: ${{ needs.check.outputs.version }}
+      VERSION: ${{ needs.prepare.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - name: Install Rust ${{ env.RUST_VERSION }}
         shell: bash
@@ -191,15 +159,16 @@ jobs:
 
   macos-pkg:
     name: macOS installer
-    needs: [check, build]
+    needs: [prepare, build]
     permissions:
       contents: read
     runs-on: macos-26
     env:
-      VERSION: ${{ needs.check.outputs.version }}
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -227,24 +196,26 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
-  release:
-    name: Publish v${{ needs.check.outputs.version }}
-    needs: [check, build, macos-pkg]
+  publish:
+    name: Publish v${{ needs.prepare.outputs.version }}
+    needs: [prepare, build, macos-pkg]
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     env:
-      VERSION: ${{ needs.check.outputs.version }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SHA: ${{ needs.prepare.outputs.sha }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
-      - name: Create GitHub release
+      - name: Create the GitHub release (and tag v${{ needs.prepare.outputs.version }})
         run: |
           # release notes: this version's section of CHANGELOG.md
           notes=$(awk -v v="## $VERSION" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md 2>/dev/null || true)
@@ -254,4 +225,4 @@ jobs:
           else
             set -- --generate-notes
           fi
-          gh release create "v$VERSION" dist/* --target "$GITHUB_SHA" --title "v$VERSION" "$@"
+          gh release create "v$VERSION" dist/* --target "$SHA" --title "v$VERSION" "$@"
