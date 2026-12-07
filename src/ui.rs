@@ -367,20 +367,6 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let bg = Style::new().bg(Color::Black);
     f.render_widget(Block::new().style(bg), area);
-    let who = match &app.employee {
-        Some(e) => Span::styled(format!("  {}", e.name), Style::new().fg(Color::White)),
-        None if app.init_error => Span::styled(format!("  {}", t!("ui.offline")), Style::new().fg(ERR)),
-        None => Span::styled(format!("  {}", t!("ui.connecting")), Style::new().fg(DIM)),
-    };
-    let mut left = vec![Span::styled(" ◷ Lazy ", Style::new().fg(Color::Black).bg(ACCENT).bold()), who];
-    if app.dry_run {
-        left.push(Span::styled("  DRY-RUN ", Style::new().fg(Color::Black).bg(WARN).bold()));
-    }
-    if let Some(version) = &app.updated_to {
-        left.push(Span::styled(format!("  ↻ {} ", t!("update.header", version = version)), Style::new().fg(Color::Black).bg(OK).bold()));
-    }
-    f.render_widget(Paragraph::new(Line::from(left)), area);
-
     let rel = match (app.today - app.date).num_days() {
         0 => t!("ui.today"),
         1 => t!("ui.yesterday"),
@@ -391,6 +377,25 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(format!("  {rel} "), Style::new().fg(DIM)),
         Span::styled(format!(" {} ", crate::i18n::current().code().to_uppercase()), Style::new().fg(DIM)),
     ]);
+
+    let tag = Span::styled(" ◷ Lazy ", Style::new().fg(Color::Black).bg(ACCENT).bold());
+    let dry = app.dry_run.then(|| Span::styled("  DRY-RUN ", Style::new().fg(Color::Black).bg(WARN).bold()));
+    let updated = app
+        .updated_to
+        .as_ref()
+        .map(|version| Span::styled(format!("  ↻ {} ", t!("update.header", version = version)), Style::new().fg(Color::Black).bg(OK).bold()));
+    // the name gives way: the badges and the date on the right stay whole
+    let fixed: usize = [Some(&tag), dry.as_ref(), updated.as_ref()].into_iter().flatten().map(|s| s.width()).sum();
+    let room = (area.width as usize).saturating_sub(fixed + right.width() + 1);
+    let who = match &app.employee {
+        Some(e) => Span::styled(format!("  {}", fit(&e.name, room.saturating_sub(2))), Style::new().fg(Color::White)),
+        None if app.init_error => Span::styled(format!("  {}", t!("ui.offline")), Style::new().fg(ERR)),
+        None => Span::styled(format!("  {}", t!("ui.connecting")), Style::new().fg(DIM)),
+    };
+    let mut left = vec![tag, who];
+    left.extend(dry);
+    left.extend(updated);
+    f.render_widget(Paragraph::new(Line::from(left)), area);
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), area);
 }
 
@@ -1105,6 +1110,25 @@ mod tests {
             let s = dump(&app, 80, 24);
             assert!(s.contains("Nederlands") && s.contains("Español"), "{lang:?}:\n{s}");
             let _ = dump(&app, 120, 30);
+        }
+        i18n::set(Lang::En);
+    }
+
+    #[test]
+    fn the_update_badge_fits_the_header_in_every_language() {
+        use crate::i18n::{self, Lang};
+        for lang in Lang::ALL {
+            i18n::set(lang);
+            let (mut app, _) = app();
+            app.employee = Some(crate::api::Employee { id: "e".into(), name: "Maximiliaan van der Westhuizen".into() });
+            app.updated_to = Some("10.20.30".into());
+            let s = dump(&app, 80, 24);
+            let header = s.lines().next().unwrap();
+            let badge = crate::t!("update.header", version = "10.20.30");
+            assert!(header.contains(&badge), "{lang:?}: the badge is cut off or overwritten:\n{header}");
+            // the date and the language on the right are still whole
+            assert!(header.trim_end().ends_with(&lang.code().to_uppercase()), "{lang:?}: {header}");
+            assert!(header.contains(&crate::i18n::date(app.date, "%A %-d %B %Y")), "{lang:?}: {header}");
         }
         i18n::set(Lang::En);
     }

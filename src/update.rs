@@ -254,9 +254,11 @@ mod tests {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..n]).to_string();
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                // a body of `->/other` redirects there, as GitHub's `releases/latest/download` does
                 let (status, body) = match files.iter().find(|(p, _)| *p == path) {
-                    Some((_, body)) => ("200 OK", body.clone()),
-                    None => ("404 Not Found", b"nope".to_vec()),
+                    Some((_, body)) if body.starts_with(b"->") => (format!("302 Found\r\nLocation: {}", String::from_utf8_lossy(&body[2..])), Vec::new()),
+                    Some((_, body)) => ("200 OK".to_string(), body.clone()),
+                    None => ("404 Not Found".to_string(), b"nope".to_vec()),
                 };
                 let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = stream.write_all(&body);
@@ -329,6 +331,20 @@ mod tests {
         }
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["timesheet"], "no temporary file left");
+    }
+
+    #[test]
+    fn redirects_are_followed_like_githubs_latest_download() {
+        let new = program(2);
+        let base = serve(vec![
+            ("/latest/latest.json", b"->/objects/manifest".to_vec()),
+            ("/objects/manifest", manifest("1.4.0", "x-test", "f", &new)),
+            ("/latest/f", b"->/objects/binary".to_vec()),
+            ("/objects/binary", new.clone()),
+        ]);
+        let (_dir, exe) = installed();
+        assert_eq!(update_once(&format!("{base}/latest"), "1.3.0", "x-test", &exe).unwrap(), Outcome::Updated("1.4.0".into()));
+        assert_eq!(std::fs::read(&exe).unwrap(), new);
     }
 
     #[test]

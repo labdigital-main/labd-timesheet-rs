@@ -907,7 +907,7 @@ impl Gui {
                     ui.label(RichText::new(format!(" {} ", t!("gui.dry_run"))).strong().background_color(tone(ui, Tone::Warn)).color(Color32::BLACK));
                 }
                 if let Some(version) = &self.app.updated_to {
-                    ui.label(RichText::new(format!(" ↻ {} ", t!("update.header", version = version))).strong().background_color(tone(ui, Tone::Ok)).color(Color32::BLACK));
+                    ui.label(RichText::new(format!(" {} ", t!("update.header", version = version))).strong().background_color(tone(ui, Tone::Ok)).color(Color32::BLACK));
                 }
             });
             let mut choice = self.app.language;
@@ -1961,6 +1961,23 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(checked, 4);
         }
+    }
+
+    // (the window's font has no ↻: a missing glyph is a panic there, so the badge is plain text)
+    #[test]
+    fn an_update_shows_a_badge_in_the_header_that_screen_readers_can_read() {
+        use crate::i18n::{self, Lang};
+        for lang in Lang::ALL {
+            i18n::set(lang);
+            let mut h = harness();
+            assert!(h.query_by_label_contains("10.20.30").is_none());
+            h.state_mut().app.on_update(crate::update::Event::Updated { version: "10.20.30".into() });
+            settle(&mut h);
+            let badge = t!("update.header", version = "10.20.30");
+            assert!(h.query_by_label_contains(&badge).is_some(), "{lang:?}: no badge '{badge}'");
+            h.check_accessibility();
+        }
+        i18n::set(Lang::En);
     }
 
     #[test]

@@ -115,3 +115,23 @@ impl Runtime {
         changed
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::FakeBackend;
+    use crate::cache::Cache;
+
+    fn start(demo: bool, dry_run: bool) -> Runtime {
+        let cfg = Config { user: "Jane Doe".into(), ..Default::default() };
+        let mut app = App::new(cfg.clone(), Cache::default(), chrono::Local::now().date_naive());
+        Runtime::start(&mut app, Box::new(FakeBackend::demo()), cfg, demo, dry_run)
+    }
+
+    #[test]
+    fn demo_and_dry_run_never_look_for_updates() {
+        assert!(start(true, false).update.is_none());
+        assert!(start(false, true).update.is_none());
+        assert!(start(true, true).update.is_none());
+    }
+}
