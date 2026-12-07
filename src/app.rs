@@ -722,11 +722,16 @@ impl App {
         self.day_entries_on(self.date)
     }
 
+    /// The day's entries, earliest start first (Simplicate lists the latest first). Entries
+    /// that start at the same time, such as those booked without one, keep their order.
     pub fn day_entries_on(&self, date: NaiveDate) -> Vec<&Hour> {
-        self.weeks
+        let mut entries: Vec<&Hour> = self
+            .weeks
             .get(&monday_of(date))
             .map(|w| w.iter().filter(|h| h.date() == Some(date)).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        entries.sort_by_key(|h| h.start());
+        entries
     }
 
     pub fn selected_entry(&self) -> Option<&Hour> {
@@ -2382,6 +2387,24 @@ mod tests {
         h.app.weeks.insert(monday, vec![]);
         h.app.day_start = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
         assert_eq!(h.app.next_start(d, 1.0, None), at("09:00"));
+    }
+
+    #[test]
+    fn the_day_list_runs_from_the_earliest_start_whatever_order_simplicate_sends() {
+        let mut h = Harness::new();
+        let d = NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let entry = |id: &str, from: &str| Hour {
+            id: id.into(),
+            hours: 1.0,
+            start_date: format!("{d} {from}:00"),
+            project: Some(Named { id: "p".into(), name: "P".into() }),
+            ..Default::default()
+        };
+        // newest first, as the API sorts them; two without a time keep their order
+        week_with(&mut h, &[]);
+        h.app.weeks.insert(monday_of(d), vec![entry("c", "10:30"), entry("b", "09:30"), entry("a", "08:30"), entry("x", "00:00"), entry("y", "00:00")]);
+        let ids: Vec<&str> = h.app.day_entries().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["x", "y", "a", "b", "c"]);
     }
 
     #[test]
