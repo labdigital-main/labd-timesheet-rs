@@ -21,7 +21,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 /// Where releases are published, when `[update] url` doesn't say.
-pub const DEFAULT_URL: &str = "https://github.com/labdigital-main/lazy-releases/releases/latest/download";
+pub const DEFAULT_URL: &str = "https://github.com/labdigital-main/labd-timesheet-rs/releases/latest/download";
 
 /// This build's version.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");

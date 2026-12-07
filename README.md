@@ -382,12 +382,9 @@ with the **Release** workflow, and version numbers come from
    - **Installer:** `Lazy-X.Y.Z.pkg`, checked by installing it.
    - **Publish:** tag `vX.Y.Z` on the merged commit, and a GitHub release with every archive, the
      installer, their `.sha256` checksums, and the `CHANGELOG.md` section as notes.
-   - **For the updater:** the same files, plus `latest.json` and one plain binary per platform
-     (`scripts/update-manifest.sh`), go to a public repository where [Updates](#updates) read them.
-     Set the repository variable `PUBLIC_RELEASES_REPO` (e.g. `my-org/lazy-releases`) and the
-     secret `PUBLIC_RELEASES_TOKEN` (may create releases there), and set `DEFAULT_URL` in
-     `src/update.rs` to `https://github.com/<repo>/releases/latest/download`. Without the variable
-     and the secret this step is skipped.
+   - **For the updater:** the release also holds `latest.json` and one plain binary per platform
+     (`scripts/update-manifest.sh`). [Updates](#updates) read them from this repository's latest
+     release, which only works while the repository is public.
 
 The run waits up to an hour for the approval. With no pending changesets, the workflow releases
 `main` as it is if its version hasn't been released yet, and otherwise fails with "already
