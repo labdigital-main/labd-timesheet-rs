@@ -1,0 +1,205 @@
+//! What the user chose in the app, kept in `~/.config/timesheet-rs/settings.json`:
+//! the language, the work week, whether underbooked days are flagged, and the days whose
+//! underbooking was dismissed.
+//! Every field has a default, so older files (and a missing one) still load.
+
+use crate::i18n::Choice;
+use chrono::{Datelike, NaiveDate};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+/// Hours in a normal workday: the default for every weekday of the work week.
+pub const DAY_TARGET: f64 = 8.0;
+
+/// Hours expected on Monday to Friday (Saturday and Sunday: none).
+pub type WorkWeek = [f64; 5];
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub language: Choice,
+    /// the work week from a Monday onwards, until the next entry; before the first one (and
+    /// when empty): [`DAY_TARGET`] on every weekday
+    #[serde(default)]
+    pub work_weeks: BTreeMap<NaiveDate, WorkWeek>,
+    /// past days that may stay underbooked without being flagged
+    #[serde(default)]
+    pub dismissed: BTreeSet<NaiveDate>,
+}
+
+/// The work week in force on a day.
+pub fn work_week_on(weeks: &BTreeMap<NaiveDate, WorkWeek>, d: NaiveDate) -> WorkWeek {
+    weeks.range(..=d).next_back().map_or([DAY_TARGET; 5], |(_, w)| *w)
+}
+
+fn path() -> PathBuf {
+    crate::oauth::Session::path_named("settings.json")
+}
+
+/// The saved settings (the defaults when there are none, or they can't be read).
+pub fn load() -> Settings {
+    std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Change one thing and save, keeping everything else as it is on disk. A file that is there
+/// but can't be read (edited by hand, say) is left alone, not overwritten with the defaults.
+pub fn update(change: impl FnOnce(&mut Settings)) -> anyhow::Result<()> {
+    update_at(&path(), change)
+}
+
+fn update_at(path: &std::path::Path, change: impl FnOnce(&mut Settings)) -> anyhow::Result<()> {
+    let mut s = match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{} can't be read, so it is left as it is: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Err(e) => return Err(anyhow::anyhow!("cannot read {}: {e}", path.display())),
+    };
+    change(&mut s);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&s)?)?;
+    Ok(())
+}
+
+/// The week as typed: `8 8 8 8 0`, `7:30 8 8 8 6`, or one number for the whole
+/// week (`36`: spread evenly over Monday to Friday).
+pub fn parse_work_week(text: &str) -> Result<WorkWeek, String> {
+    let tokens: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).collect();
+    let bad = |t: &str| crate::t!("workweek.error_value", value = t);
+    let hours = |t: &str, max: f64| -> Result<f64, String> {
+        let (h, m) = t.split_once(':').unwrap_or((t, "0"));
+        let digits = |s: &str| !s.is_empty() && s.len() <= 3 && s.chars().all(|c| c.is_ascii_digit());
+        if !digits(h) || !digits(m) {
+            return Err(bad(t));
+        }
+        let (h, m): (f64, f64) = (h.parse().map_err(|_| bad(t))?, m.parse().map_err(|_| bad(t))?);
+        let v = h + m / 60.0;
+        if m >= 60.0 || v > max { Err(bad(t)) } else { Ok(v) }
+    };
+    let week = match tokens.as_slice() {
+        [one] => [hours(one, 24.0 * 5.0)? / 5.0; 5],
+        [a, b, c, d, e] => [hours(a, 24.0)?, hours(b, 24.0)?, hours(c, 24.0)?, hours(d, 24.0)?, hours(e, 24.0)?],
+        _ => return Err(crate::t!("workweek.error_count")),
+    };
+    if week.iter().all(|h| *h == 0.0) {
+        return Err(crate::t!("workweek.error_none"));
+    }
+    Ok(week)
+}
+
+/// The week and, when the line ends in a date, the start date it asks for
+/// (`8 8 8 8 0 15-1-2027`: day first, or `2027-01-15`).
+pub fn parse_work_week_from(text: &str) -> Result<(WorkWeek, Option<NaiveDate>), String> {
+    let text = text.trim();
+    let (hours, last) = match text.rsplit_once(|c: char| c.is_whitespace() || c == ',') {
+        Some((hours, last)) => (hours, last.trim()),
+        None => (text, ""),
+    };
+    if !last.contains(['-', '/']) {
+        return Ok((parse_work_week(text)?, None));
+    }
+    // a short year (`15-1-27`) is a typo, not the year 27
+    let date = ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"]
+        .iter()
+        .find_map(|f| NaiveDate::parse_from_str(last, f).ok().filter(|d| (2000..=2100).contains(&d.year())))
+        .ok_or_else(|| crate::t!("workweek.error_date", value = last))?;
+    Ok((parse_work_week(hours)?, Some(date)))
+}
+
+/// A week the way the popup shows it: `8 8 8 8 0`, `7:30 8 8 8 6`.
+pub fn format_work_week(week: &WorkWeek) -> String {
+    week.iter().map(|h| format_hours(*h)).collect::<Vec<_>>().join(" ")
+}
+
+fn format_hours(h: f64) -> String {
+    let minutes = (h * 60.0).round() as u32;
+    if minutes.is_multiple_of(60) { (minutes / 60).to_string() } else { format!("{}:{:02}", minutes / 60, minutes % 60) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_files_still_load() {
+        let s: Settings = serde_json::from_str(r#"{"language":"nl"}"#).unwrap();
+        assert_eq!(work_week_on(&s.work_weeks, NaiveDate::from_ymd_opt(2026, 11, 26).unwrap()), [8.0; 5]);
+        assert!(s.dismissed.is_empty());
+        assert_eq!(serde_json::from_str::<Settings>("{}").unwrap(), Settings::default());
+        // flagging used to be kept here: the old key is ignored
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"flag_underbooked":false}"#).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("timesheet-settings-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // a hand edit gone wrong: four numbers for a week
+        let broken = r#"{"language":"nl","work_weeks":{"2026-11-23":[8,8,8,8]}}"#;
+        std::fs::write(&path, broken).unwrap();
+        assert!(update_at(&path, |s| s.language = Choice::default()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken, "left as it was");
+        // no file yet: made
+        std::fs::remove_file(&path).unwrap();
+        update_at(&path, |s| s.dismissed.insert(NaiveDate::from_ymd_opt(2026, 11, 26).unwrap()).then_some(()).unwrap()).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&std::fs::read_to_string(&path).unwrap()).unwrap().dismissed.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn roundtrip() {
+        let mut s = Settings::default();
+        s.work_weeks.insert(NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(), [8.0, 8.0, 8.0, 8.0, 0.0]);
+        s.dismissed.insert(NaiveDate::from_ymd_opt(2026, 11, 26).unwrap());
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn the_work_week_changes_over_time() {
+        let d = |m, n| NaiveDate::from_ymd_opt(2027, m, n).unwrap();
+        let weeks = BTreeMap::from([(d(1, 4), [8.0, 8.0, 8.0, 8.0, 0.0]), (d(6, 7), [8.0; 5])]);
+        assert_eq!(work_week_on(&weeks, d(1, 4))[4], 0.0, "from its Monday");
+        assert_eq!(work_week_on(&weeks, d(1, 1))[4], 8.0, "before the first one: the default");
+        assert_eq!(work_week_on(&weeks, d(6, 6))[4], 0.0, "until the next one");
+        assert_eq!(work_week_on(&weeks, d(6, 7))[4], 8.0);
+        assert_eq!(work_week_on(&BTreeMap::new(), d(1, 1)), [8.0; 5]);
+    }
+
+    #[test]
+    fn parses_a_week() {
+        assert_eq!(parse_work_week("8 8 8 8 0").unwrap(), [8.0, 8.0, 8.0, 8.0, 0.0]);
+        assert_eq!(parse_work_week("7:30, 8, 8 8 6").unwrap(), [7.5, 8.0, 8.0, 8.0, 6.0]);
+        assert_eq!(parse_work_week("40").unwrap(), [8.0; 5]);
+        assert_eq!(parse_work_week("36").unwrap(), [7.2; 5]);
+    }
+
+    #[test]
+    fn a_start_date_may_follow() {
+        let d = |y, m, n| NaiveDate::from_ymd_opt(y, m, n).unwrap();
+        assert_eq!(parse_work_week_from("8 8 8 8 0").unwrap(), ([8.0, 8.0, 8.0, 8.0, 0.0], None));
+        assert_eq!(parse_work_week_from("8 8 8 8 0 15-1-2027").unwrap().1, Some(d(2027, 1, 15)));
+        assert_eq!(parse_work_week_from("8 8 8 8 0 2027-01-15").unwrap().1, Some(d(2027, 1, 15)));
+        assert_eq!(parse_work_week_from("36, 1/2/2027").unwrap(), ([7.2; 5], Some(d(2027, 2, 1))));
+        for bad in ["8 8 8 8 0 15-13-2027", "8 8 8 8 0 15-1-27", "8 8 8 8 0 1-1-1999", "8 8 8 8 0 soon-ish", "15-1-2027", "8 8 8 15-1-2027"] {
+            assert!(parse_work_week_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_nonsense() {
+        for bad in ["", "8 8 8", "8 8 8 8 8 8", "a b c d e", "25 8 8 8 8", "8 8 8 8 -1", "8:75 8 8 8 8", "0", "0 0 0 0 0", "121"] {
+            assert!(parse_work_week(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn formats_what_it_parses() {
+        for w in [[8.0; 5], [7.5, 8.0, 8.0, 8.0, 6.0], [8.0, 8.0, 8.0, 8.0, 0.0]] {
+            assert_eq!(parse_work_week(&format_work_week(&w)).unwrap(), w);
+        }
+        assert_eq!(format_work_week(&[7.5, 8.0, 0.0, 8.0, 8.0]), "7:30 8 0 8 8");
+    }
+}

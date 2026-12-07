@@ -52,7 +52,9 @@ impl Loaded {
         }
         let mut app = App::new(cfg.clone(), cache, chrono::Local::now().date_naive());
         app.dry_run = dry_run;
-        app.language = crate::i18n::load_choice();
+        let saved = crate::settings::load();
+        app.language = saved.language;
+        app.use_settings(saved);
         let rt = Runtime::start(&mut app, backend, cfg, demo, dry_run);
         (app, rt)
     }

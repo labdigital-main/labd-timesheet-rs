@@ -32,6 +32,9 @@ pub struct Config {
     pub outlook_client_id: Option<String>,
     /// `[outlook] tenant`
     pub outlook_tenant: Option<String>,
+    /// `[underbooked] flag=true`: flag days under their target (orange today, red when past).
+    /// Off unless the file says so.
+    pub flag_underbooked: bool,
     /// file this config was read from (None: in-memory, e.g. --demo)
     pub path: Option<PathBuf>,
 }
@@ -58,6 +61,16 @@ impl Config {
             write_preserving(path, &set_key(&text, NUMBERS_SECTION, &tag, number))?;
         }
         self.project_numbers.insert(tag, number.to_string());
+        Ok(())
+    }
+
+    /// Set `flag=` in `[underbooked]`, in memory and (when there is a file) on disk.
+    pub fn set_flag_underbooked(&mut self, on: bool) -> Result<()> {
+        if let Some(path) = &self.path {
+            let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+            write_preserving(path, &set_key(&text, "underbooked", "flag", if on { "true" } else { "false" }))?;
+        }
+        self.flag_underbooked = on;
         Ok(())
     }
 
@@ -174,6 +187,7 @@ impl Config {
                 .get("outlook")
                 .and_then(|items| items.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("tenant")))
                 .map(|(_, v)| v.clone()),
+            flag_underbooked: ["true", "yes", "on", "1"].contains(&get("underbooked", "flag").to_lowercase().as_str()),
             path: None,
         };
         let mut required = vec![("url", &cfg.url)];
@@ -301,6 +315,30 @@ mod tests {
         // missing section
         let out = set_key("[simplicate]\nuser=x\n", NUMBERS_SECTION, "X", "1");
         assert_eq!(out, "[simplicate]\nuser=x\n\n[simplicate.project_numbers]\nX=1\n");
+    }
+
+    #[test]
+    fn flagging_underbooked_days_is_off_unless_the_file_says_so() {
+        let base = initial_config(DEFAULT_URL, Auth::Key { key: "k", secret: "s" });
+        assert!(!Config::parse(&base).unwrap().flag_underbooked);
+        assert!(Config::parse(&format!("{base}\n[underbooked]\nflag=true\n")).unwrap().flag_underbooked);
+        assert!(Config::parse(&format!("{base}\n[underbooked]\nflag = Yes\n")).unwrap().flag_underbooked);
+        assert!(!Config::parse(&format!("{base}\n[underbooked]\nflag=false\n")).unwrap().flag_underbooked);
+        // setting it keeps the rest of the file and doesn't add a second line
+        let dir = std::env::temp_dir().join(format!("timesheet-flag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("timesheet");
+        std::fs::write(&path, &base).unwrap();
+        let mut cfg = Config::parse(&base).unwrap();
+        cfg.path = Some(path.clone());
+        cfg.set_flag_underbooked(true).unwrap();
+        cfg.set_flag_underbooked(false).unwrap();
+        cfg.set_flag_underbooked(true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("flag=").count(), 1, "{text}");
+        assert!(text.contains("[jira]"), "{text}");
+        assert!(Config::parse(&text).unwrap().flag_underbooked);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
