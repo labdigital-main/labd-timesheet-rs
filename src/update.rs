@@ -10,6 +10,11 @@
 //!   "assets": { "aarch64-apple-darwin": { "file": "timesheet-v1.4.0-aarch64-apple-darwin", "sha256": "…" } } }
 //! ```
 //!
+//! `latest.json` is signed: `latest.json.sig` holds an Ed25519 signature of its exact bytes, made
+//! by the Release workflow with a private key only the repository's secret holds. Lazy has the
+//! public key built in ([`SIGNING_KEY`]) and installs nothing from a `latest.json` that isn't
+//! signed with it. The manifest names each binary's SHA-256, so the signature covers the binaries.
+//!
 //! Nothing here may get in the way of booking hours: every failure is dropped (and noted in the
 //! cache folder's `update.log`), and nothing runs with `--demo` or `--dry-run`.
 
@@ -22,6 +27,10 @@ use std::time::Duration;
 
 /// Where releases are published, when `[update] url` doesn't say.
 pub const DEFAULT_URL: &str = "https://github.com/labdigital-main/labd-timesheet-rs/releases/latest/download";
+
+/// The public half of the key releases are signed with: an Ed25519 public key, 32 bytes as 64
+/// hexadecimal characters. Without it no update is installed. See "Releasing" in the README.
+pub const SIGNING_KEY: &str = "";
 
 /// This build's version.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -74,12 +83,16 @@ struct Asset {
 pub fn spawn(base: String) -> Receiver<Event> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
+        let Some(key) = signing_key() else {
+            log("no valid release key is built in: not updating");
+            return;
+        };
         let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return };
         if !updatable(&exe) || TARGET.is_empty() {
             return;
         }
         loop {
-            let event = match update_once(&base, CURRENT, TARGET, &exe) {
+            let event = match update_once(&base, CURRENT, TARGET, &exe, &key) {
                 Ok(Outcome::Updated(version)) => Some(Event::Updated { version }),
                 Ok(Outcome::Blocked(version)) => Some(Event::Blocked { version }),
                 Ok(Outcome::UpToDate) => None,
@@ -106,22 +119,36 @@ pub fn updatable(exe: &Path) -> bool {
     !from_source && !cargo_bin
 }
 
-/// One look: if the release in `base` is newer than `current`, replace `exe` with it.
-pub fn update_once(base: &str, current: &str, target: &str, exe: &Path) -> Result<Outcome> {
+/// The key built in, when it is a real one.
+fn signing_key() -> Option<Vec<u8>> {
+    decode_hex(SIGNING_KEY).filter(|k| k.len() == 32)
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.is_ascii() {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect()
+}
+
+/// One look: if the release in `base`, signed with `key`, is newer than `current`, replace `exe` with it.
+pub fn update_once(base: &str, current: &str, target: &str, exe: &Path, key: &[u8]) -> Result<Outcome> {
     let base = base.trim_end_matches('/');
     let _ = rustls::crypto::ring::default_provider().install_default();
     let http = reqwest::blocking::Client::builder()
         .user_agent(concat!("timesheet-rs/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(120))
         .build()?;
-    let manifest: Manifest = http
-        .get(format!("{base}/latest.json"))
-        .timeout(Duration::from_secs(15))
-        .send()?
-        .error_for_status()
-        .context("reading latest.json")?
-        .json()
-        .context("latest.json isn't what it should be")?;
+    let fetch = |name: &str| -> Result<Vec<u8>> {
+        let response = http.get(format!("{base}/{name}")).timeout(Duration::from_secs(15)).send()?.error_for_status();
+        Ok(response.with_context(|| format!("reading {name}"))?.bytes()?.to_vec())
+    };
+    let (manifest, signature) = (fetch("latest.json")?, fetch("latest.json.sig")?);
+    // nothing in latest.json is believed before this
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(&manifest, &signature)
+        .map_err(|_| anyhow::anyhow!("latest.json isn't signed with the release key"))?;
+    let manifest: Manifest = serde_json::from_slice(&manifest).context("latest.json isn't what it should be")?;
     let (Some(remote), Some(have)) = (parse_version(&manifest.version), parse_version(current)) else {
         bail!("can't compare versions {:?} and {current:?}", manifest.version);
     };
@@ -240,11 +267,12 @@ fn log(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
     /// A web server for the files given (path → bytes), until the test ends.
-    fn serve(files: Vec<(&'static str, Vec<u8>)>) -> String {
+    fn serve(files: Vec<(String, Vec<u8>)>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -267,6 +295,11 @@ mod tests {
         format!("http://{addr}")
     }
 
+    fn key_pair() -> Ed25519KeyPair {
+        let rng = ring::rand::SystemRandom::new();
+        Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap()
+    }
+
     fn program(tag: u8) -> Vec<u8> {
         let mut bytes = b"\x7fELF".to_vec();
         bytes.resize(1_100_000, tag);
@@ -276,6 +309,17 @@ mod tests {
     fn manifest(version: &str, target: &str, file: &str, program: &[u8]) -> Vec<u8> {
         let sha = hex(ring::digest::digest(&ring::digest::SHA256, program).as_ref());
         format!(r#"{{"version":"{version}","assets":{{"{target}":{{"file":"{file}","sha256":"{sha}"}}}}}}"#).into_bytes()
+    }
+
+    /// `latest.json` and its signature, as the Release workflow publishes them.
+    fn signed(keys: &Ed25519KeyPair, manifest: Vec<u8>) -> Vec<(String, Vec<u8>)> {
+        let sig = keys.sign(&manifest).as_ref().to_vec();
+        vec![("/latest.json".into(), manifest), ("/latest.json.sig".into(), sig)]
+    }
+
+    fn files(mut release: Vec<(String, Vec<u8>)>, more: Vec<(&str, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+        release.extend(more.into_iter().map(|(p, b)| (p.to_string(), b)));
+        release
     }
 
     fn installed() -> (tempdir::Dir, PathBuf) {
@@ -319,10 +363,10 @@ mod tests {
 
     #[test]
     fn a_newer_release_replaces_the_program() {
-        let new = program(2);
-        let base = serve(vec![("/latest.json", manifest("1.4.0", "x-test", "timesheet-v1.4.0-x-test", &new)), ("/timesheet-v1.4.0-x-test", new.clone())]);
+        let (keys, new) = (key_pair(), program(2));
+        let base = serve(files(signed(&keys, manifest("1.4.0", "x-test", "timesheet-v1.4.0-x-test", &new)), vec![("/timesheet-v1.4.0-x-test", new.clone())]));
         let (dir, exe) = installed();
-        assert_eq!(update_once(&base, "1.3.0", "x-test", &exe).unwrap(), Outcome::Updated("1.4.0".into()));
+        assert_eq!(update_once(&base, "1.3.0", "x-test", &exe, keys.public_key().as_ref()).unwrap(), Outcome::Updated("1.4.0".into()));
         assert_eq!(std::fs::read(&exe).unwrap(), new);
         #[cfg(unix)]
         {
@@ -335,59 +379,86 @@ mod tests {
 
     #[test]
     fn redirects_are_followed_like_githubs_latest_download() {
-        let new = program(2);
+        let (keys, new) = (key_pair(), program(2));
+        let release = signed(&keys, manifest("1.4.0", "x-test", "f", &new));
+        let (json, sig) = (release[0].1.clone(), release[1].1.clone());
         let base = serve(vec![
-            ("/latest/latest.json", b"->/objects/manifest".to_vec()),
-            ("/objects/manifest", manifest("1.4.0", "x-test", "f", &new)),
-            ("/latest/f", b"->/objects/binary".to_vec()),
-            ("/objects/binary", new.clone()),
+            ("/latest/latest.json".into(), b"->/objects/manifest".to_vec()),
+            ("/objects/manifest".into(), json),
+            ("/latest/latest.json.sig".into(), b"->/objects/sig".to_vec()),
+            ("/objects/sig".into(), sig),
+            ("/latest/f".into(), b"->/objects/binary".to_vec()),
+            ("/objects/binary".into(), new.clone()),
         ]);
         let (_dir, exe) = installed();
-        assert_eq!(update_once(&format!("{base}/latest"), "1.3.0", "x-test", &exe).unwrap(), Outcome::Updated("1.4.0".into()));
+        assert_eq!(update_once(&format!("{base}/latest"), "1.3.0", "x-test", &exe, keys.public_key().as_ref()).unwrap(), Outcome::Updated("1.4.0".into()));
         assert_eq!(std::fs::read(&exe).unwrap(), new);
     }
 
     #[test]
     fn the_same_or_an_older_release_changes_nothing() {
-        let new = program(2);
-        let base = serve(vec![("/latest.json", manifest("1.3.0", "x-test", "f", &new)), ("/f", new)]);
+        let (keys, new) = (key_pair(), program(2));
+        let base = serve(files(signed(&keys, manifest("1.3.0", "x-test", "f", &new)), vec![("/f", new)]));
         let (_dir, exe) = installed();
-        assert_eq!(update_once(&base, "1.3.0", "x-test", &exe).unwrap(), Outcome::UpToDate);
-        assert_eq!(update_once(&base, "1.9.0", "x-test", &exe).unwrap(), Outcome::UpToDate);
+        let key = keys.public_key().as_ref().to_vec();
+        assert_eq!(update_once(&base, "1.3.0", "x-test", &exe, &key).unwrap(), Outcome::UpToDate);
+        assert_eq!(update_once(&base, "1.9.0", "x-test", &exe, &key).unwrap(), Outcome::UpToDate);
         // a release without a build for this platform
-        assert_eq!(update_once(&base, "1.0.0", "other", &exe).unwrap(), Outcome::UpToDate);
+        assert_eq!(update_once(&base, "1.0.0", "other", &exe, &key).unwrap(), Outcome::UpToDate);
+        assert_eq!(std::fs::read(&exe).unwrap(), program(1));
+    }
+
+    #[test]
+    fn a_release_that_isnt_signed_with_our_key_is_never_installed() {
+        let (ours, theirs, new) = (key_pair(), key_pair(), program(2));
+        let (_dir, exe) = installed();
+        let key = ours.public_key().as_ref().to_vec();
+        let m = manifest("1.4.0", "x-test", "f", &new);
+        let sig_error = |base: String| update_once(&base, "1.3.0", "x-test", &exe, &key).unwrap_err().to_string();
+        // signed with another key
+        assert!(sig_error(serve(files(signed(&theirs, m.clone()), vec![("/f", new.clone())]))).contains("signed"));
+        // no signature at all
+        assert!(sig_error(serve(vec![("/latest.json".into(), m.clone()), ("/f".into(), new.clone())])).contains("latest.json.sig"));
+        // a real signature, but of another manifest: the one served was changed
+        let mut changed = signed(&ours, m.clone());
+        changed[0].1 = manifest("1.4.0", "x-test", "f", &program(9));
+        assert!(sig_error(serve(files(changed, vec![("/f", new.clone())]))).contains("signed"));
+        // garbage for a signature
+        let garbage = vec![("/latest.json".into(), m), ("/latest.json.sig".into(), b"nope".to_vec()), ("/f".into(), new)];
+        assert!(sig_error(serve(garbage)).contains("signed"));
         assert_eq!(std::fs::read(&exe).unwrap(), program(1));
     }
 
     #[test]
     fn a_download_that_doesnt_match_is_never_installed() {
-        let new = program(2);
-        // the checksum is of another file; and a file that isn't a program at all
+        let (keys, new) = (key_pair(), program(2));
+        let key = keys.public_key().as_ref().to_vec();
+        // signed, but the checksum is of another file; and a file that isn't a program at all
         let wrong = manifest("1.4.0", "x-test", "f", &program(3));
-        let base = serve(vec![("/latest.json", wrong), ("/f", new)]);
+        let base = serve(files(signed(&keys, wrong), vec![("/f", new)]));
         let (_dir, exe) = installed();
-        assert!(update_once(&base, "1.3.0", "x-test", &exe).unwrap_err().to_string().contains("checksum"));
+        assert!(update_once(&base, "1.3.0", "x-test", &exe, &key).unwrap_err().to_string().contains("checksum"));
         let page = b"<html>not found</html>".to_vec();
-        let base = serve(vec![("/latest.json", manifest("1.4.0", "x-test", "f", &page)), ("/f", page)]);
-        assert!(update_once(&base, "1.3.0", "x-test", &exe).unwrap_err().to_string().contains("isn't a program"));
+        let base = serve(files(signed(&keys, manifest("1.4.0", "x-test", "f", &page)), vec![("/f", page)]));
+        assert!(update_once(&base, "1.3.0", "x-test", &exe, &key).unwrap_err().to_string().contains("isn't a program"));
         assert_eq!(std::fs::read(&exe).unwrap(), program(1));
         // no release published at all, or a name that points elsewhere
-        assert!(update_once(&serve(vec![]), "1.3.0", "x-test", &exe).is_err());
+        assert!(update_once(&serve(vec![]), "1.3.0", "x-test", &exe, &key).is_err());
         let sneaky = format!(r#"{{"version":"1.4.0","assets":{{"x-test":{{"file":"../x","sha256":"{}"}}}}}}"#, "0".repeat(64)).into_bytes();
-        assert!(update_once(&serve(vec![("/latest.json", sneaky)]), "1.3.0", "x-test", &exe).is_err());
+        assert!(update_once(&serve(signed(&keys, sneaky)), "1.3.0", "x-test", &exe, &key).is_err());
     }
 
     #[cfg(unix)]
     #[test]
     fn a_folder_that_cant_be_written_to_is_reported_not_failed() {
         use std::os::unix::fs::PermissionsExt;
-        let new = program(2);
-        let base = serve(vec![("/latest.json", manifest("1.4.0", "x-test", "f", &new)), ("/f", new)]);
+        let (keys, new) = (key_pair(), program(2));
+        let base = serve(files(signed(&keys, manifest("1.4.0", "x-test", "f", &new)), vec![("/f", new)]));
         let (dir, exe) = installed();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
         // running as root nothing is refused
         let writable = std::fs::File::create(dir.path().join("probe")).is_ok();
-        let outcome = update_once(&base, "1.3.0", "x-test", &exe);
+        let outcome = update_once(&base, "1.3.0", "x-test", &exe, keys.public_key().as_ref());
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         if !writable {
             assert_eq!(outcome.unwrap(), Outcome::Blocked("1.4.0".into()));
@@ -404,6 +475,43 @@ mod tests {
         // a build from source: Cargo.toml up the tree (target/debug/timesheet)
         std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
         assert!(!updatable(&dir.path().join("target/debug/timesheet")));
+    }
+
+    #[test]
+    fn the_key_built_in_is_a_real_one_or_none_yet() {
+        assert!(SIGNING_KEY.is_empty() || signing_key().is_some(), "SIGNING_KEY must be 64 hexadecimal characters: {SIGNING_KEY:?}");
+        assert_eq!(decode_hex("00ff10"), Some(vec![0, 255, 16]));
+        for bad in ["0", "zz", "0é"] {
+            assert_eq!(decode_hex(bad), None, "{bad:?}");
+        }
+        assert_eq!(signing_key(), decode_hex(SIGNING_KEY).filter(|k| k.len() == 32));
+    }
+
+    /// What the Release workflow does (scripts/sign-manifest.sh): `openssl` makes the key and the
+    /// signature, and the app, with `ring`, has to accept them. Skipped without a modern `openssl`.
+    #[test]
+    fn a_signature_made_by_openssl_is_accepted() {
+        use std::process::Command;
+        let dir = tempdir::Dir::new();
+        let path = |name: &str| dir.path().join(name);
+        let run = |args: &[&str]| Command::new("openssl").args(args).output().ok().filter(|o| o.status.success());
+        let (key, json, sig) = (path("key.pem"), path("latest.json"), path("latest.json.sig"));
+        let manifest = manifest("1.4.0", "x-test", "f", b"program");
+        std::fs::write(&json, &manifest).unwrap();
+        let s = |p: &PathBuf| p.to_str().unwrap().to_string();
+        let made = run(&["genpkey", "-algorithm", "ED25519", "-out", &s(&key)])
+            .and_then(|_| run(&["pkeyutl", "-sign", "-rawin", "-inkey", &s(&key), "-in", &s(&json), "-out", &s(&sig)]))
+            .and_then(|_| run(&["pkey", "-in", &s(&key), "-pubout", "-outform", "DER"]));
+        let Some(der) = made else {
+            eprintln!("skipped: no openssl that signs with Ed25519");
+            return;
+        };
+        // the public key is the last 32 bytes of its DER form, as the script takes it
+        let public = &der.stdout[der.stdout.len() - 32..];
+        let signature = std::fs::read(&sig).unwrap();
+        let verify = |bytes: &[u8]| ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public).verify(bytes, &signature);
+        assert!(verify(&manifest).is_ok(), "ring refuses what openssl signed");
+        assert!(verify(b"{}").is_err());
     }
 
     #[test]
