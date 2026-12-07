@@ -2703,6 +2703,10 @@ mod tests {
     #[test]
     fn week_breakdown_against_the_planning() {
         let mut h = Harness::new();
+        // the demo's Tech meeting hours are on earlier weekdays: on a Monday they're
+        // all last week, so log some today, for a not-planned project in any week
+        h.typ("tech 1 sync");
+        h.key(KeyCode::Enter);
         let b = h.app.week_breakdown();
         // the demo plans Rensa 6:00 and Acme O&O 1:30 every weekday
         let get = |b: &Breakdown, id: &str| b.rows.iter().find(|r| r.id == id).cloned().unwrap();
