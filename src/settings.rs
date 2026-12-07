@@ -4,7 +4,7 @@
 //! Every field has a default, so older files (and a missing one) still load.
 
 use crate::i18n::Choice;
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ pub const DAY_TARGET: f64 = 8.0;
 /// Hours expected on Monday to Friday (Saturday and Sunday: none).
 pub type WorkWeek = [f64; 5];
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub language: Choice,
@@ -23,9 +23,26 @@ pub struct Settings {
     /// when empty): [`DAY_TARGET`] on every weekday
     #[serde(default)]
     pub work_weeks: BTreeMap<NaiveDate, WorkWeek>,
+    /// the time a working day starts: entries are booked from there, one after the other
+    #[serde(default = "default_day_start")]
+    pub day_start: NaiveTime,
+    /// whether the day list has a column with the time each entry starts
+    #[serde(default)]
+    pub show_start_times: bool,
     /// past days that may stay underbooked without being flagged
     #[serde(default)]
     pub dismissed: BTreeSet<NaiveDate>,
+}
+
+/// 8:30
+pub fn default_day_start() -> NaiveTime {
+    NaiveTime::from_hms_opt(8, 30, 0).expect("a valid time")
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { language: Choice::default(), work_weeks: BTreeMap::new(), day_start: default_day_start(), show_start_times: false, dismissed: BTreeSet::new() }
+    }
 }
 
 /// The work week in force on a day.
@@ -88,23 +105,57 @@ pub fn parse_work_week(text: &str) -> Result<WorkWeek, String> {
     Ok(week)
 }
 
-/// The week and, when the line ends in a date, the start date it asks for
-/// (`8 8 8 8 0 15-1-2027`: day first, or `2027-01-15`).
-pub fn parse_work_week_from(text: &str) -> Result<(WorkWeek, Option<NaiveDate>), String> {
-    let text = text.trim();
-    let (hours, last) = match text.rsplit_once(|c: char| c.is_whitespace() || c == ',') {
-        Some((hours, last)) => (hours, last.trim()),
-        None => (text, ""),
-    };
-    if !last.contains(['-', '/']) {
-        return Ok((parse_work_week(text)?, None));
+/// What the work week line asks for.
+#[derive(Debug, PartialEq)]
+pub struct WorkWeekLine {
+    pub week: WorkWeek,
+    /// the day it starts to apply from (`15-1-2027`: day first, or `2027-01-15`)
+    pub start: Option<NaiveDate>,
+}
+
+/// The week, then optionally a start date: `8 8 8 8 0`, `8 8 8 8 0 15-1-2027`.
+pub fn parse_work_week_from(text: &str) -> Result<WorkWeekLine, String> {
+    let mut parts: Vec<&str> = text.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).collect();
+    let mut start = None;
+    // peel the optional date off the end (it has a - or /)
+    while let Some(last) = parts.last().copied() {
+        if last.contains(['-', '/']) {
+            if start.is_some() {
+                break;
+            }
+            // a short year (`15-1-27`) is a typo, not the year 27
+            start = Some(
+                ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"]
+                    .iter()
+                    .find_map(|f| NaiveDate::parse_from_str(last, f).ok().filter(|d| (2000..=2100).contains(&d.year())))
+                    .ok_or_else(|| crate::t!("workweek.error_date", value = last))?,
+            );
+        } else {
+            break;
+        }
+        parts.pop();
     }
-    // a short year (`15-1-27`) is a typo, not the year 27
-    let date = ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"]
-        .iter()
-        .find_map(|f| NaiveDate::parse_from_str(last, f).ok().filter(|d| (2000..=2100).contains(&d.year())))
-        .ok_or_else(|| crate::t!("workweek.error_date", value = last))?;
-    Ok((parse_work_week(hours)?, Some(date)))
+    Ok(WorkWeekLine { week: parse_work_week(&parts.join(" "))?, start })
+}
+
+/// The time a day starts, typed as `8:30`, `08:30` or `9`: hours 0 to 23, minutes 0 to 59.
+pub fn parse_day_start(text: &str) -> Result<NaiveTime, String> {
+    let text = text.trim();
+    parse_time(text).ok_or_else(|| crate::t!("daystart.error", value = text))
+}
+
+fn parse_time(text: &str) -> Option<NaiveTime> {
+    let (h, m) = text.split_once(':').unwrap_or((text, "0"));
+    let digits = |s: &str| !s.is_empty() && s.len() <= 2 && s.chars().all(|c| c.is_ascii_digit());
+    if !digits(h) || !digits(m) {
+        return None;
+    }
+    NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)
+}
+
+/// A start time the way the popup shows it: `8:30`.
+pub fn format_time(t: NaiveTime) -> String {
+    t.format("%-H:%M").to_string()
 }
 
 /// A week the way the popup shows it: `8 8 8 8 0`, `7:30 8 8 8 6`.
@@ -126,6 +177,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"language":"nl"}"#).unwrap();
         assert_eq!(work_week_on(&s.work_weeks, NaiveDate::from_ymd_opt(2026, 11, 26).unwrap()), [8.0; 5]);
         assert!(s.dismissed.is_empty());
+        assert_eq!(s.day_start, NaiveTime::from_hms_opt(8, 30, 0).unwrap(), "a day starts at 8:30 unless set");
         assert_eq!(serde_json::from_str::<Settings>("{}").unwrap(), Settings::default());
         // flagging used to be kept here: the old key is ignored
         assert_eq!(serde_json::from_str::<Settings>(r#"{"flag_underbooked":false}"#).unwrap(), Settings::default());
@@ -177,12 +229,27 @@ mod tests {
     }
 
     #[test]
+    fn the_day_start_is_a_time() {
+        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        assert_eq!(parse_day_start("9").unwrap(), t(9, 0));
+        assert_eq!(parse_day_start(" 08:30 ").unwrap(), t(8, 30));
+        assert_eq!(parse_day_start("9:15").unwrap(), t(9, 15));
+        for bad in ["", "25", "8:75", "soon", "@9", "9:5:1", "-1"] {
+            assert!(parse_day_start(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(format_time(t(9, 5)), "9:05");
+    }
+
+    #[test]
     fn a_start_date_may_follow() {
         let d = |y, m, n| NaiveDate::from_ymd_opt(y, m, n).unwrap();
-        assert_eq!(parse_work_week_from("8 8 8 8 0").unwrap(), ([8.0, 8.0, 8.0, 8.0, 0.0], None));
-        assert_eq!(parse_work_week_from("8 8 8 8 0 15-1-2027").unwrap().1, Some(d(2027, 1, 15)));
-        assert_eq!(parse_work_week_from("8 8 8 8 0 2027-01-15").unwrap().1, Some(d(2027, 1, 15)));
-        assert_eq!(parse_work_week_from("36, 1/2/2027").unwrap(), ([7.2; 5], Some(d(2027, 2, 1))));
+        let line = |text| parse_work_week_from(text).unwrap();
+        assert_eq!(line("8 8 8 8 0"), WorkWeekLine { week: [8.0, 8.0, 8.0, 8.0, 0.0], start: None });
+        assert_eq!(line("8 8 8 8 0 15-1-2027").start, Some(d(2027, 1, 15)));
+        assert_eq!(line("8 8 8 8 0 2027-01-15").start, Some(d(2027, 1, 15)));
+        assert_eq!(line("36, 1/2/2027"), WorkWeekLine { week: [7.2; 5], start: Some(d(2027, 2, 1)) });
+        // the time a day starts isn't part of this line
+        assert!(parse_work_week_from("8 8 8 8 0 @9").is_err());
         for bad in ["8 8 8 8 0 15-13-2027", "8 8 8 8 0 15-1-27", "8 8 8 8 0 1-1-1999", "8 8 8 8 0 soon-ish", "15-1-2027", "8 8 8 15-1-2027"] {
             assert!(parse_work_week_from(bad).is_err(), "{bad:?}");
         }

@@ -98,6 +98,9 @@ pub struct Hour {
     pub hours: f64,
     #[serde(default, deserialize_with = "lenient_string")]
     pub start_date: String,
+    /// `YYYY-MM-DD HH:MM:SS`, the start plus the duration
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub end_date: String,
     #[serde(default)]
     pub project: Option<Named>,
     #[serde(default)]
@@ -117,6 +120,16 @@ pub struct Hour {
 impl Hour {
     pub fn date(&self) -> Option<NaiveDate> {
         NaiveDate::parse_from_str(self.start_date.get(..10)?, "%Y-%m-%d").ok()
+    }
+
+    /// When the entry starts (`00:00` for entries booked without a time).
+    pub fn start(&self) -> Option<chrono::NaiveDateTime> {
+        chrono::NaiveDateTime::parse_from_str(self.start_date.get(..19)?, "%Y-%m-%d %H:%M:%S").ok()
+    }
+
+    /// When the entry ends (entries booked without a time end early in the morning).
+    pub fn end(&self) -> Option<chrono::NaiveDateTime> {
+        chrono::NaiveDateTime::parse_from_str(self.end_date.get(..19)?, "%Y-%m-%d %H:%M:%S").ok()
     }
 
     /// Leave, holidays, scheduled rows: not regular work.
@@ -223,7 +236,8 @@ pub fn person_name(p: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// The POST body, identical to the python implementation.
+/// The POST body: like the python implementation's, but with the time the entry starts
+/// (`start_date` is `YYYY-MM-DD HH:MM:SS`; Simplicate adds the hours to get the end).
 #[allow(clippy::too_many_arguments)]
 pub fn hours_payload(
     employee_id: &str,
@@ -231,7 +245,7 @@ pub fn hours_payload(
     service_id: &str,
     type_id: &str,
     note: &str,
-    date: NaiveDate,
+    start: chrono::NaiveDateTime,
     hours: f64,
 ) -> Value {
     json!({
@@ -241,7 +255,7 @@ pub fn hours_payload(
         "type_id": type_id,
         "note": note,
         "source": "timesheet",
-        "start_date": date.format("%Y-%m-%d").to_string(),
+        "start_date": start.format("%Y-%m-%d %H:%M:%S").to_string(),
         "hours": (hours * 100.0).round() / 100.0,
         "is_time_defined": true,
     })
@@ -628,6 +642,7 @@ impl FakeBackend {
             note: note.into(),
             hours: h,
             start_date: format!("{} 00:00:00", d.format("%Y-%m-%d")),
+            end_date: format!("{} {:02}:{:02}:00", d.format("%Y-%m-%d"), (h * 60.0) as u32 / 60, (h * 60.0) as u32 % 60),
             project: Some(Named { id: format!("project:{pid}"), name: pname.into() }),
             projectservice: Some(Named { id: format!("service:{sid}"), name: sname.into() }),
             hourtype: Some(HourType { id: "hourstype:be".into(), label: "Backend developer".into(), kind: Some("normal".into()), color: None }),
@@ -724,7 +739,13 @@ impl Backend for FakeBackend {
             id: id.clone(),
             note: s("note"),
             hours: body.get("hours").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            start_date: format!("{} 00:00:00", s("start_date")),
+            start_date: if s("start_date").len() > 10 { s("start_date") } else { format!("{} 00:00:00", s("start_date")) },
+            end_date: {
+                let start = chrono::NaiveDateTime::parse_from_str(&s("start_date"), "%Y-%m-%d %H:%M:%S")
+                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(&format!("{} 00:00:00", s("start_date")), "%Y-%m-%d %H:%M:%S"));
+                let hours = body.get("hours").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                start.map(|t| (t + chrono::Duration::minutes((hours * 60.0).round() as i64)).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default()
+            },
             project: Some(Named { id: pid, name: pname }),
             projectservice: Some(Named { id: sid, name: svc.name.clone() }),
             hourtype: Some(ht.hourstype.clone()),
@@ -813,7 +834,7 @@ mod tests {
 
     #[test]
     fn payload_matches_python() {
-        let d = NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 11, 12).unwrap().and_hms_opt(8, 30, 0).unwrap();
         let v = hours_payload("employee:1", "project:2", "service:3", "hourstype:4", "[TECH] sync", d, 1.333333);
         assert_eq!(
             v,
@@ -824,7 +845,7 @@ mod tests {
                 "type_id": "hourstype:4",
                 "note": "[TECH] sync",
                 "source": "timesheet",
-                "start_date": "2026-11-12",
+                "start_date": "2026-11-12 08:30:00",
                 "hours": 1.33,
                 "is_time_defined": true,
             })

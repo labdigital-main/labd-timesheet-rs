@@ -81,6 +81,7 @@ struct Gui {
     hours_text: String,
     /// the work week popup's field; None until it opens (then it starts as the current week)
     work_week_text: Option<String>,
+    day_start_text: Option<String>,
     /// where the input field is (the suggestions open above it)
     field_rect: Option<egui::Rect>,
 }
@@ -573,7 +574,7 @@ impl Gui {
     fn new(app: App, rt: Runtime) -> Gui {
         let mut app = app;
         app.in_window = true;
-        Gui { app, rt, line: String::new(), synced: String::new(), filter: String::new(), focus_input: true, styled: false, held: false, hours_text: String::new(), work_week_text: None, field_rect: None }
+        Gui { app, rt, line: String::new(), synced: String::new(), filter: String::new(), focus_input: true, styled: false, held: false, hours_text: String::new(), work_week_text: None, day_start_text: None, field_rect: None }
     }
 
     /// Text a little larger than egui's default, for legibility.
@@ -840,7 +841,7 @@ impl Gui {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
         let typing = ctx.memory(|m| m.focused()).is_some_and(|id| {
-            id == egui::Id::unique("entry_line") || id == egui::Id::unique("picker_filter") || id == egui::Id::unique("hours_field") || id == egui::Id::unique("work_week_field")
+            id == egui::Id::unique("entry_line") || id == egui::Id::unique("picker_filter") || id == egui::Id::unique("hours_field") || id == egui::Id::unique("work_week_field") || id == egui::Id::unique("day_start_field")
         });
         let modal = !matches!(self.app.mode, Mode::Normal);
         for ev in events {
@@ -859,6 +860,7 @@ impl Gui {
                 Key::F4 => Some(key(KeyCode::F(4))),
                 Key::F5 => Some(key(KeyCode::F(5))),
                 Key::F6 => Some(key(KeyCode::F(6))),
+                Key::F7 => Some(key(KeyCode::F(7))),
                 Key::PageUp if !modal && modifiers.shift => Some(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
                 Key::PageDown if !modal && modifiers.shift => Some(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)),
                 Key::PageUp if !modal => Some(key(KeyCode::PageUp)),
@@ -916,11 +918,15 @@ impl Gui {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        // Work week… (a setting, not something done every day) stays at the right edge, below
-        // the language menu; the other buttons wrap in what's left
+        // Day start… and Work week… (settings, not something done every day) stay at the right
+        // edge, below the language menu; the other buttons wrap in what's left
         ui.horizontal_top(|ui| {
-            let work_week = t!("gui.work_week");
-            wrapping_left(ui, button_width(ui, &work_week), |ui| self.toolbar_buttons(ui));
+            let (day_start, work_week) = (t!("gui.day_start"), t!("gui.work_week"));
+            let right = button_width(ui, &day_start) + button_width(ui, &work_week) + ui.spacing().item_spacing.x;
+            wrapping_left(ui, right, |ui| self.toolbar_buttons(ui));
+            if ui.button(day_start).on_hover_text(t!("gui.day_start_hint", key = "F7")).clicked() {
+                self.app.open_day_start();
+            }
             if ui.button(work_week).on_hover_text(t!("gui.work_week_hint", key = "F4")).clicked() {
                 self.app.open_work_week();
             }
@@ -1101,12 +1107,16 @@ impl Gui {
         egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
             // the header row on a band of its own, in the semibold face (egui's "strong" is only a
             // colour, which the body text can't be told apart from); the entries striped below it
-            let grid = egui::Grid::new("entries").num_columns(5).spacing([16.0, 6.0]).with_row_color(|row, style| match row {
+            let show_start = self.app.show_start_times;
+            let grid = egui::Grid::new("entries").num_columns(if show_start { 6 } else { 5 }).spacing([16.0, 6.0]).with_row_color(|row, style| match row {
                 0 => Some(style.visuals.widgets.inactive.weak_bg_fill),
                 r if r % 2 == 0 => Some(style.visuals.faint_bg_color),
                 _ => None,
             });
             grid.show(ui, |ui| {
+                if show_start {
+                    ui.label(semibold(&t!("gui.col_start"), 14.0));
+                }
                 for col in [t!("gui.col_hours"), t!("gui.col_tag"), t!("gui.col_what"), t!("gui.col_note")] {
                     ui.label(semibold(&col, 14.0));
                 }
@@ -1116,6 +1126,9 @@ impl Gui {
                     let selected = self.app.selected == Some(i);
                     let (tag, note) = h.tag_and_summary().unwrap_or_default();
                     let what_short = format!("{} {} {}", fmt_hm(h.hours), if tag.is_empty() { h.project_name().to_string() } else { tag.clone() }, note);
+                    if show_start {
+                        ui.label(h.start().map(|s| s.format("%H:%M").to_string()).unwrap_or_default());
+                    }
                     let hours = ui.add(egui::Button::selectable(selected, fmt_hm(h.hours)));
                     let hours = hours.on_hover_text(t!("gui.select_entry", entry = what_short));
                     if hours.clicked() {
@@ -1395,6 +1408,7 @@ impl Gui {
                         ("F4".into(), t!("gui.help_work_week")),
                         ("F5".into(), t!("gui.help_dismiss")),
                         ("F6".into(), t!("help.next_underbooked")),
+                        ("F7".into(), t!("gui.help_day_start")),
                         ("Tab / Shift+Tab".into(), t!("gui.help_tab")),
                     ];
                     egui::Grid::new("help_keys").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
@@ -1527,6 +1541,49 @@ impl Gui {
                 }
                 if !matches!(self.app.mode, Mode::WorkWeek { .. }) {
                     self.work_week_text = None;
+                }
+            }
+            Mode::DayStart { error, show, .. } => {
+                let mut show = show;
+                let mut go = false;
+                let mut cancel = false;
+                let current = match &self.app.mode {
+                    Mode::DayStart { input, .. } => input.text(),
+                    _ => String::new(),
+                };
+                let text = self.day_start_text.get_or_insert(current);
+                let r = egui::Modal::new(egui::Id::unique("day_start")).show(ctx, |ui| {
+                    let label = ui.heading(t!("daystart.title"));
+                    let resp = ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique("day_start_field")).hint_text("8:30"));
+                    let resp = resp.labelled_by(label.id);
+                    if !resp.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                        resp.request_focus();
+                    }
+                    ui.label(RichText::new(t!("daystart.hint")).weak());
+                    ui.checkbox(&mut show, t!("daystart.show"));
+                    if let Some(e) = &error {
+                        ui.colored_label(tone(ui, Tone::Err), t!("gui.error", message = e));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        go = ui.button(t!("gui.save")).clicked();
+                        cancel = ui.button(t!("gui.cancel")).clicked();
+                    });
+                });
+                let text = self.day_start_text.clone().unwrap_or_default();
+                if let Mode::DayStart { input, show: on, .. } = &mut self.app.mode {
+                    *on = show;
+                    if input.text() != text {
+                        input.set(&text);
+                    }
+                }
+                if go {
+                    self.app.confirm_day_start(&text);
+                } else if cancel || r.should_close() {
+                    self.app.mode = Mode::Normal;
+                }
+                if !matches!(self.app.mode, Mode::DayStart { .. }) {
+                    self.day_start_text = None;
                 }
             }
             Mode::Language(sel) => {
@@ -1993,6 +2050,40 @@ mod tests {
     }
 
     #[test]
+    fn day_start_is_its_own_popup_next_to_work_week() {
+        let mut h = harness();
+        let day_start = h.get_by_label("Day start…").rect();
+        let work_week = h.get_by_label("Work week…").rect();
+        assert!(day_start.right() <= work_week.left(), "next to Work week…: {day_start:?} {work_week:?}");
+        assert!((day_start.center().y - work_week.center().y).abs() < 2.0, "on the same row");
+        h.get_by_label("Day start…").click();
+        settle(&mut h);
+        assert!(matches!(h.state().app.mode, Mode::DayStart { .. }));
+        h.get_by_label("Cancel").click();
+        settle(&mut h);
+        assert!(matches!(h.state().app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn start_times_are_a_column_when_the_checkbox_is_ticked() {
+        let mut h = harness();
+        assert!(!h.state().app.show_start_times);
+        assert!(h.query_by_label("Start").is_none(), "no column by default");
+        h.get_by_label("Day start…").click();
+        settle(&mut h);
+        h.get_by_label("Show start times in the day list").click();
+        settle(&mut h);
+        h.get_by_label("Save").click();
+        settle(&mut h);
+        assert!(h.state().app.show_start_times);
+        let header = h.get_by_label("Start").rect();
+        let hours = h.get_by_label("Hours").rect();
+        assert!(header.right() <= hours.left(), "the column comes first: {header:?} {hours:?}");
+        // the demo's entry of today was booked without a time
+        assert!(h.query_by_label("00:00").is_some());
+    }
+
+    #[test]
     fn language_and_work_week_stay_right_while_the_other_buttons_wrap() {
         for width in [900.0, 640.0, 480.0, 380.0] {
             let mut h = Harness::builder().with_size(egui::vec2(width, 700.0)).build_eframe(|_| {
@@ -2005,6 +2096,8 @@ mod tests {
             });
             wait(&mut h, "connected", |g| g.app.employee.is_some());
             let work_week = h.get_by_label("Work week…").rect();
+            let day_start = h.get_by_label("Day start…").rect();
+            assert!(!day_start.intersects(work_week), "{width}: {day_start:?} {work_week:?}");
             let help = h.get_by_label("Help").rect();
             let first = h.get_by_label("Previous day").rect();
             assert!(work_week.right() > width - 40.0, "{width}: Work week at the right: {work_week:?}");

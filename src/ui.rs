@@ -100,7 +100,7 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
         Mode::Language(sel) => draw_language(f, app, *sel, area),
         Mode::Hours { tag, input, error } => {
             let q = t!("hours.title", tag = tag);
-            let r = centered(area, (q.width() as u16 + 8).clamp(44, 80), 7);
+            let r = centered(area, (q.width() as u16 + 8).clamp(44, 80), 8);
             f.render_widget(Clear, r);
             let title = format!(" {q} ");
             let block = popup_block(&title, ACCENT)
@@ -121,7 +121,7 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
         }
         Mode::WorkWeek { input, error, from, flag } => {
             let q = t!("workweek.title");
-            let r = centered(area, (q.width() as u16 + 8).clamp(50, 80), 10);
+            let r = centered(area, (q.width() as u16 + 8).clamp(50, 80), 11);
             f.render_widget(Clear, r);
             let title = format!(" {q} ");
             let block = popup_block(&title, ACCENT)
@@ -140,6 +140,32 @@ pub fn draw(f: &mut Frame, app: &App, tick: usize) {
                 Line::from(vec![
                     Span::styled(if *flag { "[x] " } else { "[ ] " }, Style::new().fg(ACCENT).bold()),
                     Span::raw(t!("workweek.flag")),
+                ]),
+            ];
+            f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }), inner);
+            let before: String = text.chars().take(input.cursor()).collect();
+            f.set_cursor_position(Position { x: inner.x + 2 + before.width() as u16, y: inner.y });
+        }
+        Mode::DayStart { input, error, show } => {
+            let q = t!("daystart.title");
+            let r = centered(area, (q.width() as u16 + 8).clamp(44, 80), 7);
+            f.render_widget(Clear, r);
+            let title = format!(" {q} ");
+            let block = popup_block(&title, ACCENT)
+                .title_bottom(Line::from(Span::styled(format!(" {} ", t!("daystart.keys")), Style::new().fg(DIM))).centered());
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            let text = input.text();
+            let lines = vec![
+                Line::from(vec![Span::styled("❯ ", Style::new().fg(ACCENT)), Span::raw(text.clone())]),
+                match error {
+                    Some(e) => Line::from(Span::styled(format!("✗ {e}"), Style::new().fg(ERR))),
+                    None => Line::from(Span::styled(t!("daystart.hint"), Style::new().fg(DIM))),
+                },
+                // a checkbox, toggled with Tab
+                Line::from(vec![
+                    Span::styled(if *show { "[x] " } else { "[ ] " }, Style::new().fg(ACCENT).bold()),
+                    Span::raw(t!("daystart.show")),
                 ]),
             ];
             f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }), inner);
@@ -531,7 +557,12 @@ fn draw_entries(f: &mut Frame, app: &App, area: Rect, tick: usize) {
             let base = if Some(h.id.as_str()) == editing_id { base.fg(WARN) } else { base };
             let hours = Cell::from(Line::from(fmt_hm(h.hours)).right_aligned()).style(base.bold());
             let tag = Cell::from(Span::styled(tag, Style::new().fg(if leave { LEAVE } else { ACCENT }).bold()));
-            let mut cells = vec![hours, Cell::from(badge), tag];
+            let mut cells = Vec::new();
+            if app.show_start_times {
+                let start = h.start().map(|s| s.format("%H:%M").to_string()).unwrap_or_default();
+                cells.push(Cell::from(Span::styled(start, Style::new().fg(DIM))));
+            }
+            cells.extend([hours, Cell::from(badge), tag]);
             if wide {
                 cells.push(Cell::from(h.project_name().to_string()).style(base));
                 cells.push(Cell::from(h.service_name().to_string()).style(base));
@@ -548,7 +579,11 @@ fn draw_entries(f: &mut Frame, app: &App, area: Rect, tick: usize) {
         })
         .collect();
 
-    let widths: Vec<Constraint> = if wide {
+    let mut widths: Vec<Constraint> = Vec::new();
+    if app.show_start_times {
+        widths.push(Constraint::Length(5));
+    }
+    widths.extend(if wide {
         vec![
             Constraint::Length(5),
             Constraint::Length(1),
@@ -560,7 +595,7 @@ fn draw_entries(f: &mut Frame, app: &App, area: Rect, tick: usize) {
         ]
     } else {
         vec![Constraint::Length(5), Constraint::Length(1), Constraint::Length(9), Constraint::Fill(3), Constraint::Fill(2)]
-    };
+    });
     let table = Table::new(rows, widths)
         .column_spacing(1)
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
@@ -919,7 +954,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         k("tag/service …", &t!("help.service")),
         k("^P  ^O", &t!("help.planning_calendar")),
         k("F2  F3", &t!("help.panel_language")),
-        k("F4  F5  F6", &t!("help.work_week_dismiss")),
+        k("F4  F7  F5  F6", &t!("help.work_week_dismiss")),
         h(&t!("help.hours")),
         k("1  1.30  1:30", "1h · 1h30 · 1h30"),
         k(".20  20  90m", &t!("help.minutes")),
