@@ -226,3 +226,18 @@ jobs:
             set -- --generate-notes
           fi
           gh release create "v$VERSION" dist/* --target "$SHA" --title "v$VERSION" "$@"
+      - name: Publish for the updater (public releases repository)
+        # Lazy looks for new versions in a place that needs no login. Set the repository variable
+        # PUBLIC_RELEASES_REPO (e.g. my-org/lazy-releases) and the secret PUBLIC_RELEASES_TOKEN
+        # (can create releases there); without them this step is skipped.
+        env:
+          PUBLIC_REPO: ${{ vars.PUBLIC_RELEASES_REPO }}
+          PUBLIC_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN }}
+        run: |
+          if [ -z "$PUBLIC_REPO" ] || [ -z "$PUBLIC_TOKEN" ]; then
+            echo "PUBLIC_RELEASES_REPO / PUBLIC_RELEASES_TOKEN not set: not published for the updater"
+            exit 0
+          fi
+          scripts/update-manifest.sh "$VERSION" dist public
+          GH_TOKEN="$PUBLIC_TOKEN" gh release create "v$VERSION" public/* dist/Lazy-*.pkg dist/*.tar.gz \
+            --repo "$PUBLIC_REPO" --title "v$VERSION" --notes "Lazy $VERSION"

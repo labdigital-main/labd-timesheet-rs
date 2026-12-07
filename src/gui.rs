@@ -906,6 +906,9 @@ impl Gui {
                 if self.app.dry_run {
                     ui.label(RichText::new(format!(" {} ", t!("gui.dry_run"))).strong().background_color(tone(ui, Tone::Warn)).color(Color32::BLACK));
                 }
+                if let Some(version) = &self.app.updated_to {
+                    ui.label(RichText::new(format!(" ↻ {} ", t!("update.header", version = version))).strong().background_color(tone(ui, Tone::Ok)).color(Color32::BLACK));
+                }
             });
             let mut choice = self.app.language;
             if ui.horizontal(|ui| language_menu(ui, &mut choice, true)).inner {

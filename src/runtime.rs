@@ -6,6 +6,7 @@ use crate::app::{self, App};
 use crate::calendar;
 use crate::config::Config;
 use crate::jira;
+use crate::update;
 use crate::worker::{self, Event, Job};
 use chrono::NaiveDate;
 use std::sync::mpsc::{Receiver, Sender};
@@ -15,6 +16,8 @@ pub struct Runtime {
     events: Receiver<Event>,
     jira: Option<(Sender<String>, Receiver<jira::Event>)>,
     outlook: Option<(Sender<NaiveDate>, Receiver<calendar::Event>)>,
+    /// looking for a newer version (not with `--demo` or `--dry-run`)
+    update: Option<Receiver<update::Event>>,
     /// `--demo`: made-up meetings instead of Outlook
     demo: bool,
 }
@@ -48,8 +51,9 @@ impl Runtime {
         if dry_run {
             app.cal_memory.detach();
         }
+        let update = if demo || dry_run { None } else { cfg.update_base().map(update::spawn) };
         let (jobs, events) = worker::spawn(backend, cfg);
-        Runtime { jobs, events, jira, outlook, demo }
+        Runtime { jobs, events, jira, outlook, update, demo }
     }
 
     /// Send what the app queued and feed it what came back. True when the app
@@ -94,6 +98,12 @@ impl Runtime {
         if let Some((_, cal)) = &self.outlook {
             while let Ok(ev) = cal.try_recv() {
                 app.on_calendar(ev);
+                changed = true;
+            }
+        }
+        if let Some(updates) = &self.update {
+            while let Ok(ev) = updates.try_recv() {
+                app.on_update(ev);
                 changed = true;
             }
         }

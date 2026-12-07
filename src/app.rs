@@ -350,6 +350,8 @@ pub struct App {
     pub saved_note: Option<String>,
     /// ticket titles are looked up in Jira
     pub jira_enabled: bool,
+    /// the version Lazy has replaced itself with while running: it takes a restart
+    pub updated_to: Option<String>,
     pub jira: HashMap<String, JiraTitle>,
     /// ticket keys to look up (sent to the Jira thread)
     pub jira_outbox: Vec<String>,
@@ -440,6 +442,7 @@ impl App {
             bound_tags: HashSet::new(),
             saved_note: None,
             jira_enabled: false,
+            updated_to: None,
             jira: HashMap::new(),
             jira_outbox: Vec::new(),
             login_link: None,
@@ -1068,6 +1071,16 @@ impl App {
             return None;
         }
         self.jira.get(ticket?)
+    }
+
+    pub fn on_update(&mut self, ev: crate::update::Event) {
+        match ev {
+            crate::update::Event::Updated { version } => {
+                self.toast(Level::Success, t!("update.done", version = &version));
+                self.updated_to = Some(version);
+            }
+            crate::update::Event::Blocked { version } => self.toast(Level::Info, t!("update.blocked", version = &version)),
+        }
     }
 
     pub fn on_jira(&mut self, ev: jira::Event) {
@@ -2300,6 +2313,18 @@ mod tests {
         h.key(KeyCode::Enter);
         assert!(h.app.flag_underbooked);
         assert_eq!(h.app.day_state(d(25)), DayState::Missed);
+    }
+
+    #[test]
+    fn an_update_is_said_in_a_toast_and_stays_in_the_header() {
+        let mut h = Harness::new();
+        assert_eq!(h.app.updated_to, None);
+        h.app.on_update(crate::update::Event::Blocked { version: "1.4.0".into() });
+        assert!(h.app.toast.as_ref().is_some_and(|t| t.text.contains("1.4.0") && t.text.contains("releases")));
+        assert_eq!(h.app.updated_to, None, "nothing was installed");
+        h.app.on_update(crate::update::Event::Updated { version: "1.4.0".into() });
+        assert!(h.app.toast.as_ref().is_some_and(|t| t.text.contains("1.4.0") && t.text.contains("restart")));
+        assert_eq!(h.app.updated_to.as_deref(), Some("1.4.0"));
     }
 
     #[test]

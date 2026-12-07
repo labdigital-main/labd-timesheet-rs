@@ -19,6 +19,7 @@ mod settings;
 mod setup;
 mod start;
 mod ui;
+mod update;
 mod worker;
 
 use anyhow::Result;

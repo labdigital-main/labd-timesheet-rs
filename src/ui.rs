@@ -376,6 +376,9 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     if app.dry_run {
         left.push(Span::styled("  DRY-RUN ", Style::new().fg(Color::Black).bg(WARN).bold()));
     }
+    if let Some(version) = &app.updated_to {
+        left.push(Span::styled(format!("  ↻ {} ", t!("update.header", version = version)), Style::new().fg(Color::Black).bg(OK).bold()));
+    }
     f.render_widget(Paragraph::new(Line::from(left)), area);
 
     let rel = match (app.today - app.date).num_days() {

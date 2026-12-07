@@ -348,6 +348,22 @@ login Simplicate's MCP server uses; its tokens also work for API v2.
     cargo run -- --tui --demo
     cargo build --no-default-features   # terminal only
 
+## Updates
+
+Lazy updates itself. When it starts (and every few hours while it runs) it looks in the public
+releases for a newer version, downloads the one for your machine, checks its SHA-256 checksum and
+replaces itself. You keep working: a message and a **↻ updated to X – restart** badge in the
+header say when to restart to use the new version.
+
+- **Where:** `[update] url` in `~/.timesheet` (a folder with `latest.json` and the binaries).
+  `[update] auto=false`, or an empty `url=`, turns it off. `TIMESHEET_UPDATE_URL` overrides the url.
+- **When not:** never with `--demo` or `--dry-run`, nor for a build from source or `cargo install`.
+- **Can't replace itself?** If Lazy isn't allowed to write where it is installed, it says so once
+  and points to the releases page. The macOS installer makes you the owner of `Lazy.app` so that it can;
+  a version installed before updating existed needs one manual install first.
+- **Problems:** the last thing that went wrong is in `update.log` in the cache folder
+  (`~/Library/Caches/timesheet-rs/` on a Mac, `~/.cache/timesheet-rs/` on Linux).
+
 ## Releasing
 
 Nothing is released automatically: merging a pull request only merges it. Releases are made by hand
@@ -366,6 +382,12 @@ with the **Release** workflow, and version numbers come from
    - **Installer:** `Lazy-X.Y.Z.pkg`, checked by installing it.
    - **Publish:** tag `vX.Y.Z` on the merged commit, and a GitHub release with every archive, the
      installer, their `.sha256` checksums, and the `CHANGELOG.md` section as notes.
+   - **For the updater:** the same files, plus `latest.json` and one plain binary per platform
+     (`scripts/update-manifest.sh`), go to a public repository where [Updates](#updates) read them.
+     Set the repository variable `PUBLIC_RELEASES_REPO` (e.g. `my-org/lazy-releases`) and the
+     secret `PUBLIC_RELEASES_TOKEN` (may create releases there), and set `DEFAULT_URL` in
+     `src/update.rs` to `https://github.com/<repo>/releases/latest/download`. Without the variable
+     and the secret this step is skipped.
 
 The run waits up to an hour for the approval. With no pending changesets, the workflow releases
 `main` as it is if its version hasn't been released yet, and otherwise fails with "already
