@@ -1,6 +1,6 @@
 {
   "name": "timesheet",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Release tooling for the timesheet TUI (the app itself is Rust; see Cargo.toml)",
   "scripts": {
