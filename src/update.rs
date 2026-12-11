@@ -30,7 +30,7 @@ pub const DEFAULT_URL: &str = "https://github.com/labdigital-main/labd-timesheet
 
 /// The public half of the key releases are signed with: an Ed25519 public key, 32 bytes as 64
 /// hexadecimal characters. Without it no update is installed. See "Releasing" in the README.
-pub const SIGNING_KEY: &str = "";
+pub const SIGNING_KEY: &str = "b7f576a7e47bd24fef3c0163eb8318e06c2da1d49e8313040480ffb497343583";
 
 /// This build's version.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -478,13 +478,13 @@ mod tests {
     }
 
     #[test]
-    fn the_key_built_in_is_a_real_one_or_none_yet() {
-        assert!(SIGNING_KEY.is_empty() || signing_key().is_some(), "SIGNING_KEY must be 64 hexadecimal characters: {SIGNING_KEY:?}");
+    fn the_key_built_in_is_a_real_one() {
+        // without it no installed Lazy would ever update again
+        assert!(signing_key().is_some(), "SIGNING_KEY must be 64 hexadecimal characters: {SIGNING_KEY:?}");
         assert_eq!(decode_hex("00ff10"), Some(vec![0, 255, 16]));
         for bad in ["0", "zz", "0é"] {
             assert_eq!(decode_hex(bad), None, "{bad:?}");
         }
-        assert_eq!(signing_key(), decode_hex(SIGNING_KEY).filter(|k| k.len() == 32));
     }
 
     /// What the Release workflow does (scripts/sign-manifest.sh): `openssl` makes the key and the
