@@ -32,6 +32,10 @@ pub struct Config {
     pub outlook_client_id: Option<String>,
     /// `[outlook] tenant`
     pub outlook_tenant: Option<String>,
+    /// `[update] url`: where releases are published (None: the default; empty turns updating off)
+    pub update_url: Option<String>,
+    /// `[update] auto=false`: don't update by itself
+    pub update_off: bool,
     /// `[underbooked] flag=true`: flag days under their target (orange today, red when past).
     /// Off unless the file says so.
     pub flag_underbooked: bool,
@@ -72,6 +76,20 @@ impl Config {
         }
         self.flag_underbooked = on;
         Ok(())
+    }
+
+    /// Where to look for new releases: `[update] url` (or `TIMESHEET_UPDATE_URL`), the default when
+    /// missing, None when `auto=false` or the url is empty.
+    pub fn update_base(&self) -> Option<String> {
+        if self.update_off {
+            return None;
+        }
+        let url = std::env::var("TIMESHEET_UPDATE_URL").ok().or_else(|| self.update_url.clone());
+        match url {
+            None => Some(crate::update::DEFAULT_URL.to_string()),
+            Some(u) if u.trim().is_empty() => None,
+            Some(u) => Some(u),
+        }
     }
 
     /// Jira site for ticket titles: `[jira] url`, the default when missing, None when empty.
@@ -187,6 +205,11 @@ impl Config {
                 .get("outlook")
                 .and_then(|items| items.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("tenant")))
                 .map(|(_, v)| v.clone()),
+            update_url: sections
+                .get("update")
+                .and_then(|items| items.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("url")))
+                .map(|(_, v)| v.trim_end_matches('/').to_string()),
+            update_off: ["false", "no", "off", "0"].contains(&get("update", "auto").to_lowercase().as_str()),
             flag_underbooked: ["true", "yes", "on", "1"].contains(&get("underbooked", "flag").to_lowercase().as_str()),
             path: None,
         };
@@ -400,6 +423,19 @@ mod tests {
         assert!(cfg.oauth);
         assert!(cfg.key.is_empty() && cfg.secret.is_empty());
         assert!(!Config::parse("[simplicate]\nuser=x\nurl=https://x\nkey=k\nsecret=s\n").unwrap().oauth);
+    }
+
+    #[test]
+    fn updates_come_from_the_default_unless_set_or_off() {
+        let base = "[simplicate]\nuser=x\nurl=https://x\nauth=oauth\n";
+        let default = Some(crate::update::DEFAULT_URL.to_string());
+        assert_eq!(Config::parse(base).unwrap().update_base(), default);
+        let other = Config::parse(&format!("{base}[update]\nurl=https://example.org/releases/\n")).unwrap();
+        assert_eq!(other.update_base().as_deref(), Some("https://example.org/releases"));
+        for off in ["auto=false", "auto=off", "auto=0", "url="] {
+            assert_eq!(Config::parse(&format!("{base}[update]\n{off}\n")).unwrap().update_base(), None, "{off}");
+        }
+        assert_eq!(Config::parse(&format!("{base}[update]\nauto=true\n")).unwrap().update_base(), default);
     }
 
     #[test]

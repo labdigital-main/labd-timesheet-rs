@@ -216,7 +216,13 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Create the GitHub release (and tag v${{ needs.prepare.outputs.version }})
+        env:
+          # the private key the updater's releases are signed with (see "Releasing" in the README)
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
+          # what Lazy's updater reads: latest.json, signed, and one plain binary per platform
+          scripts/update-manifest.sh "$VERSION" dist dist
+          scripts/sign-manifest.sh dist/latest.json
           # release notes: this version's section of CHANGELOG.md
           notes=$(awk -v v="## $VERSION" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md 2>/dev/null || true)
           if [ -n "$(echo "$notes" | tr -d '[:space:]')" ]; then

@@ -348,6 +348,22 @@ login Simplicate's MCP server uses; its tokens also work for API v2.
     cargo run -- --tui --demo
     cargo build --no-default-features   # terminal only
 
+## Updates
+
+Lazy updates itself. When it starts (and every few hours while it runs) it looks in the public
+releases for a newer version, downloads the one for your machine, checks its SHA-256 checksum and
+replaces itself. You keep working: a message and a **↻ updated to X – restart** badge in the
+header say when to restart to use the new version.
+
+- **Where:** `[update] url` in `~/.timesheet` (a folder with `latest.json` and the binaries).
+  `[update] auto=false`, or an empty `url=`, turns it off. `TIMESHEET_UPDATE_URL` overrides the url.
+- **When not:** never with `--demo` or `--dry-run`, nor for a build from source or `cargo install`.
+- **Can't replace itself?** If Lazy isn't allowed to write where it is installed, it says so once
+  and points to the releases page. The macOS installer makes you the owner of `Lazy.app` so that it can;
+  a version installed before updating existed needs one manual install first.
+- **Problems:** the last thing that went wrong is in `update.log` in the cache folder
+  (`~/Library/Caches/timesheet-rs/` on a Mac, `~/.cache/timesheet-rs/` on Linux).
+
 ## Releasing
 
 Nothing is released automatically: merging a pull request only merges it. Releases are made by hand
@@ -366,10 +382,26 @@ with the **Release** workflow, and version numbers come from
    - **Installer:** `Lazy-X.Y.Z.pkg`, checked by installing it.
    - **Publish:** tag `vX.Y.Z` on the merged commit, and a GitHub release with every archive, the
      installer, their `.sha256` checksums, and the `CHANGELOG.md` section as notes.
+   - **For the updater:** the release also holds `latest.json`, its signature `latest.json.sig`, and
+     one plain binary per platform (`scripts/update-manifest.sh`, `scripts/sign-manifest.sh`).
+     [Updates](#updates) read them from this repository's latest release, which only works while
+     the repository is public.
 
 The run waits up to an hour for the approval. With no pending changesets, the workflow releases
 `main` as it is if its version hasn't been released yet, and otherwise fails with "already
 released". So a run that failed, or whose release PR was merged by hand, can simply be run again.
+
+**The release key.** Lazy only installs an update whose `latest.json` is signed with the release
+key, so a compromised release can't push code to everyone. Make it once, with a recent `openssl`:
+
+    openssl genpkey -algorithm ED25519 -out release-key.pem
+    openssl pkey -in release-key.pem -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'
+
+Put the whole of `release-key.pem` in the repository secret **`RELEASE_SIGNING_KEY`** (*Settings →
+Secrets and variables → Actions*), keep a copy somewhere safe, and delete the file. The second
+command prints the public key (64 characters): that is `SIGNING_KEY` in `src/update.rs`. The Release
+workflow refuses to run with a key the app doesn't have. A lost or leaked key can only be replaced
+by releasing an app with a new public key, which everyone then installs by hand.
 
 **What this needs:**
 - **Workflow permissions:** *Settings → Actions → General → Workflow permissions* must allow "Read

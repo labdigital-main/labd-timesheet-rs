@@ -6,6 +6,7 @@ use crate::app::{self, App};
 use crate::calendar;
 use crate::config::Config;
 use crate::jira;
+use crate::update;
 use crate::worker::{self, Event, Job};
 use chrono::NaiveDate;
 use std::sync::mpsc::{Receiver, Sender};
@@ -15,6 +16,8 @@ pub struct Runtime {
     events: Receiver<Event>,
     jira: Option<(Sender<String>, Receiver<jira::Event>)>,
     outlook: Option<(Sender<NaiveDate>, Receiver<calendar::Event>)>,
+    /// looking for a newer version (not with `--demo` or `--dry-run`)
+    update: Option<Receiver<update::Event>>,
     /// `--demo`: made-up meetings instead of Outlook
     demo: bool,
 }
@@ -48,8 +51,9 @@ impl Runtime {
         if dry_run {
             app.cal_memory.detach();
         }
+        let update = if demo || dry_run { None } else { cfg.update_base().map(update::spawn) };
         let (jobs, events) = worker::spawn(backend, cfg);
-        Runtime { jobs, events, jira, outlook, demo }
+        Runtime { jobs, events, jira, outlook, update, demo }
     }
 
     /// Send what the app queued and feed it what came back. True when the app
@@ -97,11 +101,37 @@ impl Runtime {
                 changed = true;
             }
         }
+        if let Some(updates) = &self.update {
+            while let Ok(ev) = updates.try_recv() {
+                app.on_update(ev);
+                changed = true;
+            }
+        }
         app.tick();
         // replies to what was just handled
         if !app.outbox.is_empty() || !app.jira_outbox.is_empty() || !app.cal_outbox.is_empty() {
             changed |= self.pump(app);
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::FakeBackend;
+    use crate::cache::Cache;
+
+    fn start(demo: bool, dry_run: bool) -> Runtime {
+        let cfg = Config { user: "Jane Doe".into(), ..Default::default() };
+        let mut app = App::new(cfg.clone(), Cache::default(), chrono::Local::now().date_naive());
+        Runtime::start(&mut app, Box::new(FakeBackend::demo()), cfg, demo, dry_run)
+    }
+
+    #[test]
+    fn demo_and_dry_run_never_look_for_updates() {
+        assert!(start(true, false).update.is_none());
+        assert!(start(false, true).update.is_none());
+        assert!(start(true, true).update.is_none());
     }
 }

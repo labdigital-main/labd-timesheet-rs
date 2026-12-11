@@ -5,6 +5,12 @@
 set -e
 mkdir -p /usr/local/bin
 ln -sfn /Applications/Lazy.app/Contents/MacOS/timesheet /usr/local/bin/timesheet
+# The person who installs owns the app, so Lazy can update itself later without asking for a
+# password (the installer itself runs as root).
+user=$(stat -f%Su /dev/console 2>/dev/null || true)
+if [ -n "$user" ] && [ "$user" != root ] && [ -d /Applications/Lazy.app ]; then
+  chown -R "$user" /Applications/Lazy.app || true
+fi
 # The app was called Timesheet before 1.1: remove that copy (same app, so only
 # when it is ours), so there aren't two.
 old=/Applications/Timesheet.app
